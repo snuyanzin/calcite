@@ -1382,7 +1382,7 @@ public class RexSimplify {
     for (RexNode operand : call.getOperands()) {
       operand = simplify(operand, UNKNOWN);
       if (!RexUtil.isNull(operand)
-          && operandSet.add(operand)) {
+          && (operandSet.add(operand) || !RexUtil.isDeterministic(operand))) {
         operands.add(operand);
       }
       if (!operand.getType().isNullable()) {

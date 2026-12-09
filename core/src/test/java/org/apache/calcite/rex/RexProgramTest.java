@@ -5134,6 +5134,18 @@ class RexProgramTest extends RexProgramTestBase {
     checkSimplifyUnchanged(expr);
   }
 
+  /** Duplicate non-deterministic operands must not be dropped during
+   * simplification, because each occurrence is evaluated independently. */
+  @Test void testSimplifyDuplicateNonDeterministic() {
+    final SqlOperator ndc = getNoDeterministicOperator();
+    final RexNode a = rexBuilder.makeCall(ndc);
+    final RexNode b = rexBuilder.makeCall(ndc);
+
+    checkSimplifyUnchanged(and(a, b));
+    checkSimplifyUnchanged(or(a, b));
+    checkSimplifyUnchanged(coalesce(a, b));
+  }
+
   /** An operator that overrides the {@link #getStrongPolicyInference}
    * method. */
   private static class SqlSpecialOperatorWithPolicy extends SqlSpecialOperator {

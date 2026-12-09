@@ -1579,7 +1579,8 @@ public class RexUtil {
           stack.push(operands.get(i));
         }
       } else {
-        if (!current.isAlwaysTrue() && digests.add(current)) {
+        if (!current.isAlwaysTrue()
+            && (digests.add(current) || !isDeterministic(current))) {
           builder.add(current);
         }
       }
@@ -1648,7 +1649,8 @@ public class RexUtil {
       }
       return;
     default:
-      if (!node.isAlwaysFalse() && set.add(node)) {
+      if (!node.isAlwaysFalse()
+          && (set.add(node) || !isDeterministic(node))) {
         builder.add(node);
       }
     }
