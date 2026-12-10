@@ -1506,6 +1506,379 @@ public abstract class EnumerableDefaults {
   }
 
   /**
+   * Left mark join implementation based on hash. It will keep all rows from the left side and
+   * creates a new attribute to mark the rows from left input as having join partners from right
+   * side or not. Refer to <a href="https://dl.gi.de/items/c5f7c49f-1572-490e-976a-cc4292519bdd">
+   *   The Complete Story of Joins (in HyPer)</a>. The implementation in the paper targets the case
+   * of a single join key that is not null‑safe, which is a representative scenario. We need to
+   * consider the more general case of multiple join keys, including both the null‑safe and not
+   * null‑safe. The key point is whether the marker should be FALSE or NULL when the hash table
+   * match fails.
+   *
+   * <p> Left mark join is produced by rewriting IN/SOME/EXISTS subqueries, so left mark join will
+   * never contain both not null-safe join keys and non-equi predicates.
+   *
+   * @param outer                       Left input
+   * @param inner                       Right input
+   * @param outerKeyNullAwareSelector   Function that extracts keys from the row of left input
+   *                                    (return NULL when a not null-safe key has a NULL value)
+   * @param innerKeyNullAwareSelector   Function that extracts keys from the row of right input
+   *                                    (return NULL when a not null-safe key has a NULL value)
+   * @param outerNullSafeKeySelector    Function that extracts the null-safe keys from the row of
+   *                                    left input
+   * @param innerNullSafeKeySelector    Function that extracts the null-safe keys from the row of
+   *                                    right input
+   * @param atMostOneNotNullSafeKey     True when there is at most one not null-safe key in join
+   *                                    keys
+   * @param resultSelector              Function that concats the row of left input and marker
+   * @param comparer                    Function that compares the keys
+   * @param nullSafeComparer            Function that compares the null-safe keys
+   * @param nonEquiPredicate            Non-equi predicate that can return NULL
+   * @param equiPredicate               Equi predicate that can return NULL
+   */
+  public static <TSource, TInner, TKey, TNsKey, TResult> Enumerable<TResult> leftMarkHashJoin(
+      final Enumerable<TSource> outer, final Enumerable<TInner> inner,
+      final Function1<TSource, TKey> outerKeyNullAwareSelector,
+      final Function1<TInner, TKey> innerKeyNullAwareSelector,
+      final @Nullable Function1<TSource, TNsKey> outerNullSafeKeySelector,
+      final @Nullable Function1<TInner, TNsKey> innerNullSafeKeySelector,
+      final boolean atMostOneNotNullSafeKey,
+      final Function2<TSource, @Nullable Boolean, TResult> resultSelector,
+      final @Nullable EqualityComparer<TKey> comparer,
+      final @Nullable EqualityComparer<TNsKey> nullSafeComparer,
+      final @Nullable NullablePredicate2<TSource, TInner> nonEquiPredicate,
+      final NullablePredicate2<TSource, TInner> equiPredicate) {
+    if (atMostOneNotNullSafeKey) {
+      return leftMarkHashJoinOptimized(outer, inner, outerKeyNullAwareSelector,
+          innerKeyNullAwareSelector, outerNullSafeKeySelector, innerNullSafeKeySelector,
+          resultSelector, comparer, nullSafeComparer, nonEquiPredicate);
+    }
+    return leftMarkHashJoinGeneral(outer, inner, outerKeyNullAwareSelector,
+        innerKeyNullAwareSelector, outerNullSafeKeySelector, innerNullSafeKeySelector,
+        resultSelector, comparer, nullSafeComparer, nonEquiPredicate, equiPredicate);
+  }
+
+  /**
+   * For other join types (especially INNER join), the hash table can be used to quickly determine
+   * which right-side rows should be joined with a given left-side row. But left mark join is more
+   * complicated. The <code>marker</code> indicates whether a left row has a join partner on the
+   * right side, it is a three-valued boolean, meaning we need to know the actual result (TRUE,
+   * FALSE, or NULL) of the join condition.
+   *
+   * <p> Join key comes in two categories:
+   * <ul>
+   *   <li>null-safe key (IS NOT DISTINCT FROM): it only produces TRUE/FALSE.</li>
+   *   <li>not null-safe key (EQUALS): it produces a three-valued boolean.</li>
+   * </ul>
+   *
+   * <p> If all join keys are null-safe, we can get the comparison result (TRUE or FALSE) based on
+   * hash table matching.
+   *
+   * <p> If there are multiple not null-safe join keys, the hash table matching alone is
+   * insufficient to determine the comparison result. However, if there is only one not null-safe
+   * key, we can record, for each value of the null-safe keys, whether this key has NULL values
+   * when constructing the hash table. During probing, if no match is found in the hash table and
+   * a right row with the same null-safe keys has a NULL value on this unique not null-safe key,
+   * we can know that the <code>marker</code> is NULL.
+   */
+  static <TSource, TInner, TKey, TNsKey, TResult> Enumerable<TResult> leftMarkHashJoinOptimized(
+      final Enumerable<TSource> outer, final Enumerable<TInner> inner,
+      final Function1<TSource, TKey> outerKeyNullAwareSelector,
+      final Function1<TInner, TKey> innerKeyNullAwareSelector,
+      final @Nullable Function1<TSource, TNsKey> outerNullSafeKeySelector,
+      final @Nullable Function1<TInner, TNsKey> innerNullSafeKeySelector,
+      final Function2<TSource, @Nullable Boolean, TResult> resultSelector,
+      final @Nullable EqualityComparer<TKey> comparer,
+      final @Nullable EqualityComparer<TNsKey> nullSafeComparer,
+      final @Nullable NullablePredicate2<TSource, TInner> nonEquiPredicate) {
+    return new AbstractEnumerable<TResult>() {
+      @Override public Enumerator<TResult> enumerator() {
+        HashTableWithNullSafeKeySet<TKey, TNsKey, TInner> ht =
+            HashTableWithNullSafeKeySet.build(inner, innerKeyNullAwareSelector,
+                innerNullSafeKeySelector, comparer, nullSafeComparer);
+
+        return new Enumerator<TResult>() {
+          Enumerator<TSource> outers = outer.enumerator();
+          @Nullable Boolean marker = false;
+
+          @Override public TResult current() {
+            return resultSelector.apply(outers.current(), marker);
+          }
+
+          @Override public boolean moveNext() {
+            if (!outers.moveNext()) {
+              return false;
+            }
+            marker = false;
+            final TSource outerRow = outers.current();
+            final TKey outerKey = outerKeyNullAwareSelector.apply(outerRow);
+            if (outerNullSafeKeySelector != null
+                && !ht.containsNullSafeKey(outerNullSafeKeySelector.apply(outerRow))) {
+              // there are null-safe keys, but there is no match in the hash table of null-safe
+              // keys. The marker is FALSE
+              return true;
+            }
+
+            if (outerKey == null) {
+              // outerRow has a NULL value on the unique not null-safe key. The marker is NULL
+              marker = null;
+            } else {
+              Enumerable<TInner> innerEnumerable = ht.lookup.get(outerKey);
+              if (innerEnumerable == null) {
+                // no match found in the hash table. If a right row with the same null-safe keys
+                // has a NULL value on the unique not null-safe key, the marker is NULL.
+                final boolean hasNull = outerNullSafeKeySelector == null
+                    ? ht.lookup.containsKey(null)
+                    : ht.containsNullKeyRow(outerNullSafeKeySelector.apply(outerRow));
+                marker = hasNull ? null : false;
+              } else {
+                if (nonEquiPredicate == null) {
+                  marker = true;
+                } else {
+                  try (Enumerator<TInner> innerEnumerator = innerEnumerable.enumerator()) {
+                    while (innerEnumerator.moveNext()) {
+                      final TInner innerRow = innerEnumerator.current();
+                      Boolean predicateMatched = nonEquiPredicate.apply(outerRow, innerRow);
+                      if (predicateMatched == null) {
+                        marker = null;
+                      } else if (predicateMatched) {
+                        marker = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            // if the inner is empty set, convert the NULL marker to FALSE
+            if (marker == null && ht.buildSideIsEmpty) {
+              marker = false;
+            }
+            return true;
+          }
+
+          @Override public void reset() {
+            outers.reset();
+          }
+
+          @Override public void close() {
+            outers.close();
+          }
+        };
+      }
+    };
+  }
+
+  /**
+   * As described in {@link #leftMarkHashJoinOptimized}, if there are multiple not null-safe join
+   * keys, the hash table matching alone is insufficient to determine the comparison result. For
+   * left rows that fail to match in the hash table, we need to apply the equi-predicate against
+   * the right-side rows one by one to determine whether the <code>marker</code> should be
+   * FALSE or NULL.
+   */
+  static <TSource, TInner, TKey, TNsKey, TResult> Enumerable<TResult> leftMarkHashJoinGeneral(
+      final Enumerable<TSource> outer, final Enumerable<TInner> inner,
+      final Function1<TSource, TKey> outerKeyNullAwareSelector,
+      final Function1<TInner, TKey> innerKeyNullAwareSelector,
+      final @Nullable Function1<TSource, TNsKey> outerNullSafeKeySelector,
+      final @Nullable Function1<TInner, TNsKey> innerNullSafeKeySelector,
+      final Function2<TSource, @Nullable Boolean, TResult> resultSelector,
+      final @Nullable EqualityComparer<TKey> comparer,
+      final @Nullable EqualityComparer<TNsKey> nullSafeComparer,
+      final @Nullable NullablePredicate2<TSource, TInner> nonEquiPredicate,
+      final NullablePredicate2<TSource, TInner> equiPredicate) {
+    return new AbstractEnumerable<TResult>() {
+      @Override public Enumerator<TResult> enumerator() {
+        HashTableWithNullSafeKeySet<TKey, TNsKey, TInner> ht =
+            HashTableWithNullSafeKeySet.build(inner, innerKeyNullAwareSelector,
+                innerNullSafeKeySelector, comparer, nullSafeComparer);
+
+        return new Enumerator<TResult>() {
+          Enumerator<TSource> outers = outer.enumerator();
+          @Nullable Boolean marker = false;
+
+          @Override public TResult current() {
+            return resultSelector.apply(outers.current(), marker);
+          }
+
+          @Override public boolean moveNext() {
+            if (!outers.moveNext()) {
+              return false;
+            }
+            marker = false;
+            final TSource outerRow = outers.current();
+            final TKey outerKey = outerKeyNullAwareSelector.apply(outerRow);
+            if (outerNullSafeKeySelector != null
+                && !ht.containsNullSafeKey(outerNullSafeKeySelector.apply(outerRow))) {
+              // there are null-safe keys, but there is no match in the hash table of null-safe
+              // keys. The marker is FALSE
+              return true;
+            }
+
+            if (outerKey == null) {
+              // outerRow has NULL values on at least one not null-safe key. Need to apply the
+              // equi-predicate against all right-side rows to determine the marker is FALSE or NULL
+              flag:
+              for (Enumerable<TInner> eachInnerEnumerable : ht.lookup.values()) {
+                try (Enumerator<TInner> eachInnerEnumerator = eachInnerEnumerable.enumerator()) {
+                  while (eachInnerEnumerator.moveNext()) {
+                    TInner eachInnerRow = eachInnerEnumerator.current();
+                    Boolean equiPredicateMatched = equiPredicate.apply(outerRow, eachInnerRow);
+                    if (equiPredicateMatched == null) {
+                      marker = null;
+                      break flag;
+                    }
+                  }
+                }
+              }
+            } else {
+              Enumerable<TInner> innerEnumerable = ht.lookup.get(outerKey);
+              if (innerEnumerable == null) {
+                // no match found in the hash table. If there are any NULL values on not
+                // null-safe keys, need to apply the equi-predicate against those rows to determine
+                // the marker is FALSE or NULL.
+                Enumerable<TInner> nullValueOnNotNullSafeKey = ht.lookup.get(null);
+                if (nullValueOnNotNullSafeKey != null) {
+                  try (Enumerator<TInner> enumerator = nullValueOnNotNullSafeKey.enumerator()) {
+                    while (enumerator.moveNext()) {
+                      TInner nullValueOnNotNullSafeKeyRow = enumerator.current();
+                      Boolean equiPredicateMatched =
+                          equiPredicate.apply(outerRow, nullValueOnNotNullSafeKeyRow);
+                      if (equiPredicateMatched == null) {
+                        marker = null;
+                        break;
+                      }
+                    }
+                  }
+                }
+              } else {
+                if (nonEquiPredicate == null) {
+                  marker = true;
+                } else {
+                  try (Enumerator<TInner> innerEnumerator = innerEnumerable.enumerator()) {
+                    while (innerEnumerator.moveNext()) {
+                      final TInner innerRow = innerEnumerator.current();
+                      Boolean predicateMatched = nonEquiPredicate.apply(outerRow, innerRow);
+                      if (predicateMatched == null) {
+                        marker = null;
+                      } else if (predicateMatched) {
+                        marker = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (marker == null && ht.buildSideIsEmpty) {
+              marker = false;
+            }
+            return true;
+          }
+
+          @Override public void reset() {
+            outers.reset();
+          }
+
+          @Override public void close() {
+            outers.close();
+          }
+        };
+      }
+    };
+  }
+
+  /**
+   * The implementation of left mark join based on nested loop.
+   * This is a unified implementation supporting both correlated and non-correlated cases.
+   *
+   * @param outer           Left input
+   * @param innerProvider   Function that provides inner enumerable for each outer row
+   *                        (for correlated join, pass outerRow -> correlatedInner)
+   *                        (for non-correlated join, pass outerRow -> staticInner)
+   * @param predicate       Non-equi predicate that can return NULL
+   * @param resultSelector  Function that concats the row of left input and marker
+   */
+  private static <TSource, TInner, TResult> Enumerable<TResult> leftMarkJoinInternal(
+      final Enumerable<TSource> outer,
+      final Function1<TSource, Enumerable<TInner>> innerProvider,
+      final NullablePredicate2<TSource, TInner> predicate,
+      final Function2<TSource, @Nullable Boolean, TResult> resultSelector) {
+    return new AbstractEnumerable<TResult>() {
+      @Override public Enumerator<TResult> enumerator() {
+        return new Enumerator<TResult>() {
+          Enumerator<TSource> outers = outer.enumerator();
+          @Nullable Boolean marker = false;
+
+          @Override public TResult current() {
+            return resultSelector.apply(outers.current(), marker);
+          }
+
+          @Override public boolean moveNext() {
+            if (!outers.moveNext()) {
+              return false;
+            }
+            marker = false;
+            final TSource outerRow = outers.current();
+            Enumerable<TInner> innerEnumerable = innerProvider.apply(outerRow);
+            if (innerEnumerable != null) {
+              try (Enumerator<TInner> inners = innerEnumerable.enumerator()) {
+                while (inners.moveNext()) {
+                  final TInner innerRow = inners.current();
+                  Boolean predicateMatched = predicate.apply(outerRow, innerRow);
+                  if (predicateMatched == null) {
+                    marker = null;
+                  } else if (predicateMatched) {
+                    marker = true;
+                    break;
+                  }
+                }
+              }
+            }
+            return true;
+          }
+
+          @Override public void reset() {
+            outers.reset();
+          }
+
+          @Override public void close() {
+            outers.close();
+          }
+        };
+      }
+    };
+  }
+
+  /**
+   * For each row of the {@code outer} enumerable returns correlated rows
+   * from the inner enumerable generated for each outer row, filtered by a predicate
+   * (correlated LEFT_MARK join).
+   */
+  public static <TSource, TInner, TResult> Enumerable<TResult> correlateLeftMarkJoin(
+      final Enumerable<TSource> outer,
+      final Function1<TSource, Enumerable<TInner>> inner,
+      final NullablePredicate2<TSource, TInner> predicate,
+      final Function2<TSource, @Nullable Boolean, TResult> resultSelector) {
+    return leftMarkJoinInternal(outer, inner, predicate, resultSelector);
+  }
+
+  /**
+   * The implementation of left mark join based on nested loop.
+   *
+   * @param outer           Left input
+   * @param inner           Right input
+   * @param predicate       Non-equi predicate that can return NULL
+   * @param resultSelector  Function that concats the row of left input and marker
+   */
+  public static <TSource, TInner, TResult> Enumerable<TResult> leftMarkNestedLoopJoin(
+      final Enumerable<TSource> outer, final Enumerable<TInner> inner,
+      final NullablePredicate2<TSource, TInner> predicate,
+      final Function2<TSource, @Nullable Boolean, TResult> resultSelector) {
+    return leftMarkJoinInternal(outer, ignored -> inner, predicate, resultSelector);
+  }
+
+  /**
    * For each row of the {@code outer} enumerable returns the correlated rows
    * from the {@code inner} enumerable.
    */
@@ -3843,6 +4216,113 @@ public abstract class EnumerableDefaults {
     source.into(tempList);
     sink.removeAll(tempList);
     return sink;
+  }
+
+  /**
+   * Default implementation of
+   * {@link ExtendedEnumerable#update(List, Function1, Function1, Function1)}.
+   *
+   * <p>Builds a map from source-row keys to replacement rows in a single pass
+   * over the source, then performs a single pass over the sink, replacing
+   * matched rows in place.
+   */
+  public static <T, TKey> long update(
+      Enumerable<T> source,
+      List<T> sink,
+      Function1<T, TKey> sinkKeySelector,
+      Function1<T, TKey> sourceKeySelector,
+      Function1<T, T> sourceTransform) {
+    final Map<TKey, T> updateMap = new HashMap<>();
+    try (Enumerator<T> e = source.enumerator()) {
+      while (e.moveNext()) {
+        final T row = e.current();
+        updateMap.put(sourceKeySelector.apply(row), sourceTransform.apply(row));
+      }
+    }
+    long updateCount = 0;
+    final ListIterator<T> it = sink.listIterator();
+    while (it.hasNext()) {
+      final T current = it.next();
+      final T newRow = updateMap.get(sinkKeySelector.apply(current));
+      if (newRow != null) {
+        it.set(newRow);
+        updateCount++;
+      }
+    }
+    return updateCount;
+  }
+
+  /**
+   * Hash table with null-safe key set.
+   *
+   * @param <TKey>    key type
+   * @param <TNsKey>  null-safe key type
+   * @param <TData>   build side row type
+   */
+  static class HashTableWithNullSafeKeySet<TKey, TNsKey, TData> {
+    final Lookup<TKey, TData> lookup;
+    final Set<Wrapped<TNsKey>> nullSafeKeySet;
+    // null-safe keys of the rows that have a NULL value on the not null-safe key
+    final Set<Wrapped<TNsKey>> nullSafeKeySetOfNullKeyRows;
+    final EqualityComparer<TNsKey> nullSafeComparer;
+    // whether the build side is empty set
+    final boolean buildSideIsEmpty;
+
+    private HashTableWithNullSafeKeySet(
+        Lookup<TKey, TData> lookup,
+        Set<Wrapped<TNsKey>> nullSafeKeySet,
+        Set<Wrapped<TNsKey>> nullSafeKeySetOfNullKeyRows,
+        EqualityComparer<TNsKey> nullSafeComparer) {
+      this.lookup = lookup;
+      this.nullSafeKeySet = nullSafeKeySet;
+      this.nullSafeKeySetOfNullKeyRows = nullSafeKeySetOfNullKeyRows;
+      this.nullSafeComparer = nullSafeComparer;
+      this.buildSideIsEmpty = lookup.isEmpty();
+    }
+
+    static <TKey, TNsKey, TData> HashTableWithNullSafeKeySet<TKey, TNsKey, TData> build(
+        Enumerable<TData> data,
+        Function1<TData, TKey> keyNullAwareSelector,
+        @Nullable Function1<TData, TNsKey> nullSafeKeySelector,
+        @Nullable EqualityComparer<TKey> comparer,
+        @Nullable EqualityComparer<TNsKey> nullSafeComparer) {
+      Map<TKey, List<TData>> map =
+          comparer == null
+              ? new HashMap<>()
+              : new WrapMap<>(() -> new HashMap<Wrapped<TKey>, List<TData>>(), comparer);
+      Set<Wrapped<TNsKey>> nullSafeKeySet = new HashSet<>();
+      Set<Wrapped<TNsKey>> nullSafeKeySetOfNullKeyRows = new HashSet<>();
+      nullSafeComparer = nullSafeComparer == null ? Functions.identityComparer() : nullSafeComparer;
+
+      try (Enumerator<TData> enumerator = data.enumerator()) {
+        while (enumerator.moveNext()) {
+          TData row = enumerator.current();
+          TKey nullAwareKey = keyNullAwareSelector.apply(row);
+          appendDataForKey(map, nullAwareKey, row);
+          if (nullSafeKeySelector != null) {
+            Wrapped<TNsKey> nullSafeKey =
+                Wrapped.upAs(nullSafeComparer, nullSafeKeySelector.apply(row));
+            nullSafeKeySet.add(nullSafeKey);
+            if (nullAwareKey == null) {
+              nullSafeKeySetOfNullKeyRows.add(nullSafeKey);
+            }
+          }
+        }
+      }
+      Lookup<TKey, TData> nullAwareLookup = new LookupImpl<>(map);
+      return new HashTableWithNullSafeKeySet<>(nullAwareLookup, nullSafeKeySet,
+          nullSafeKeySetOfNullKeyRows, nullSafeComparer);
+    }
+
+    public boolean containsNullSafeKey(TNsKey key) {
+      return nullSafeKeySet.contains(Wrapped.upAs(nullSafeComparer, key));
+    }
+
+    /** Returns whether a row with the given null-safe keys has a NULL value
+     * on the not null-safe key. */
+    public boolean containsNullKeyRow(TNsKey key) {
+      return nullSafeKeySetOfNullKeyRows.contains(Wrapped.upAs(nullSafeComparer, key));
+    }
   }
 
   /** Enumerable that implements take-while.
