@@ -281,10 +281,42 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     expr("^TIMESTAMP '12-21-99, 12:30:00'^")
         .fails("(?s).*Illegal TIMESTAMP literal.*");
 
+    expr("^TIME WITH LOCAL TIME ZONE '12:00:00 PM'^")
+        .fails("(?s).*Illegal TIME WITH LOCAL TIME ZONE literal.*");
     expr("^TIMESTAMP WITH LOCAL TIME ZONE '12-21-99, 12:30:00'^")
         .fails("(?s).*Illegal TIMESTAMP WITH LOCAL TIME ZONE literal.*");
     expr("^TIMESTAMP WITH TIME ZONE '12-21-99, 12:30:00'^")
-        .fails("(?s).*Illegal TIMESTAMP literal.*");
+        .fails("(?s).*Illegal TIMESTAMP WITH TIME ZONE literal.*");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8014">[CALCITE-8014]
+   * AssertionError when validating a TIME WITH LOCAL TIME ZONE literal</a>. */
+  @Test void testTimeWithLocalTimeZoneLiteral() {
+    expr("TIME WITH LOCAL TIME ZONE '03:04:05'")
+        .columnType("TIME_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
+    expr("TIME WITH LOCAL TIME ZONE '03:04:05.123'")
+        .columnType("TIME_WITH_LOCAL_TIME_ZONE(3) NOT NULL");
+  }
+
+  /**
+   * Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7052">[CALCITE-7052]
+   * When conformance specifies isGroupbyAlias = true the validator rejects legal queries</a>.
+   */
+  @Test void testHavingTableAlias() {
+    sql("select ename as deptno from emp as e join dept as d on "
+        + "e.deptno = d.deptno group by ^deptno^")
+        .fails("Column 'DEPTNO' is ambiguous");
+    sql("select ename as deptno from emp as e join dept as d on "
+        + "e.deptno = d.deptno group by ^deptno^")
+        .withConformance(SqlConformanceEnum.LENIENT)
+        .ok();
+    sql("SELECT ALL - cor0.empno AS empno "
+        + "FROM emp AS cor0 GROUP BY empno HAVING NOT ( cor0.empno ) IS NULL")
+        .withConformance(SqlConformanceEnum.LENIENT)
+        .ok();
+    sql("select floor(empno/2) as empno from emp group by empno")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
   }
 
   /** PostgreSQL and Redshift allow TIMESTAMP literals that contain only a
