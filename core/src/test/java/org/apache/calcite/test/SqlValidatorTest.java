@@ -5009,6 +5009,310 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         .ok()
         .withConformance(SqlConformanceEnum.ORACLE_12)
         .ok();
+
+    // Unqualified common column in SELECT should succeed even when
+    // identifier expansion is disabled.
+    sql("select deptno from emp join dept using (deptno)")
+        .withValidatorIdentifierExpansion(true)
+        .ok();
+
+    sql("select deptno from emp join dept using (deptno)")
+        .withValidatorIdentifierExpansion(false)
+        .ok();
+
+    sql("select deptno from emp natural join dept")
+        .withValidatorIdentifierExpansion(false)
+        .ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8012">[CALCITE-8012]
+   * Parser cannot parse the rewritten SELECT * of a JOIN with USING or a NATURAL JOIN</a>. */
+  @Test void testJoinUsingStarExpansion() {
+    final String left = "SELECT COALESCE(`DEPT`.`DEPTNO`, `D2`.`DEPTNO`) AS `DEPTNO`,"
+        + " `DEPT`.`NAME`, `D2`.`NAME` AS `NAME0`\n"
+        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`\n"
+        + "LEFT JOIN `CATALOG`.`SALES`.`DEPT` AS `D2` USING (`DEPTNO`)";
+    sql("select * from dept left join dept as d2 using (deptno)")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(left);
+    sql(left).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
+
+    final String natural = "SELECT COALESCE(`DEPT`.`DEPTNO`, `D2`.`DEPTNO`) AS `DEPTNO`,"
+        + " COALESCE(`DEPT`.`NAME`, `D2`.`NAME`) AS `NAME`\n"
+        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`\n"
+        + "NATURAL INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `D2`";
+    sql("select * from dept natural join dept as d2")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(natural);
+    sql(natural).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
+
+    final String threeWay = "SELECT COALESCE(COALESCE(`DEPT`.`DEPTNO`, `D2`.`DEPTNO`),"
+        + " `D3`.`DEPTNO`) AS `DEPTNO`,"
+        + " `DEPT`.`NAME`, `D2`.`NAME` AS `NAME0`, `D3`.`NAME` AS `NAME1`\n"
+        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`\n"
+        + "INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `D2` USING (`DEPTNO`)\n"
+        + "INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `D3` USING (`DEPTNO`)";
+    sql("select * from dept join dept as d2 using (deptno)"
+        + " join dept as d3 using (deptno)")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(threeWay);
+    sql(threeWay).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7880">[CALCITE-7880]
+   * Unqualified common column of JOIN USING has the left column's type,
+   * so arithmetic on it can overflow</a>.
+   *
+   * <p>A common column has the same widened type with and without
+   * identifier expansion enabled. */
+  @Test void testJoinUsingMixedNumericCommonColumn() {
+    final String from = " from (values (cast(2147483647 as integer))) as l(k)"
+        + " join (values (cast(2147483647 as bigint))) as r(k) using (k)";
+    sql("select k" + from).columnType("BIGINT NOT NULL");
+    sql("select k" + from)
+        .withValidatorIdentifierExpansion(false)
+        .columnType("BIGINT NOT NULL");
+    sql("select k + 1" + from)
+        .withValidatorIdentifierExpansion(true)
+        .columnType("BIGINT NOT NULL");
+  }
+
+  /** Tests that an unqualified common column in ORDER BY is valid for
+   * JOINs with USING and for NATURAL JOINs. */
+  @Test void testOrderByUnqualifiedCommonColumn() {
+    sql("select name from emp join dept using (deptno) order by deptno").ok();
+    sql("select name from emp natural join dept order by deptno").ok();
+    sql("select name from emp full join dept using (deptno) order by deptno").ok();
+    sql("select name from emp left join dept using (deptno) order by deptno").ok();
+    sql("select name from emp right join dept using (deptno) order by deptno").ok();
+    sql("select name from emp join dept using (deptno) order by deptno desc").ok();
+    sql("select name from emp join dept using (deptno)"
+        + " order by deptno nulls first").ok();
+    sql("select count(*) from emp join dept using (deptno)"
+        + " group by deptno").ok();
+    sql("select count(*) from emp join dept using (deptno)"
+        + " group by deptno order by deptno").ok();
+    sql("select deptno from emp join dept using (deptno)")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .ok();
+    sql("select deptno from emp join dept using (deptno)"
+        + " order by deptno")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .ok();
+    sql("select deptno as d from emp join dept using (deptno)"
+        + " order by deptno")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .ok();
+
+    final String sql = "select name from emp join dept using (deptno) order by deptno";
+    final String expected = "SELECT `DEPT`.`NAME`\n"
+        + "FROM `CATALOG`.`SALES`.`EMP` AS `EMP`\n"
+        + "INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `DEPT` USING (`DEPTNO`)\n"
+        + "ORDER BY `EMP`.`DEPTNO`";
+    sql(sql)
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(expected);
+
+    final String fullSql =
+        "select name from emp full join dept using (deptno) order by deptno";
+    final String fullExpected = "SELECT `DEPT`.`NAME`\n"
+        + "FROM `CATALOG`.`SALES`.`EMP` AS `EMP`\n"
+        + "FULL JOIN `CATALOG`.`SALES`.`DEPT` AS `DEPT` USING (`DEPTNO`)\n"
+        + "ORDER BY COALESCE(`EMP`.`DEPTNO`, `DEPT`.`DEPTNO`)";
+    sql(fullSql)
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(fullExpected);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7051">[CALCITE-7051]
+   * JOIN with USING does not match the appropriate columns when caseSensitive is false</a>. */
+  @Test void testSelectJoinUsingCommonColumnCaseSensitive() {
+    ImmutableSet<String> columnNames = ImmutableSet.of("DEPTNO", "deptno", "DeptNo", "dEptNO");
+    ImmutableList<String> empTableNames =
+        ImmutableList.of("S.EMP_UPPER", "S.emp_lower", "S.Emp_Mixed");
+    ImmutableList<String> deptTableNames =
+        ImmutableList.of("S.DEPT_UPPER", "S.dept_lower", "S.Dept_Mixed");
+    Set<List<String>> cartesianedSet =
+        Sets.cartesianProduct(
+            columnNames,
+            ImmutableSet.copyOf(empTableNames),
+            ImmutableSet.copyOf(deptTableNames),
+            columnNames);
+
+    for (List<String> list : cartesianedSet) {
+      String sql =
+          String.format(Locale.ROOT, "select %s from %s join %s using (%s)", list.get(0),
+          list.get(1),
+          list.get(2),
+          list.get(3));
+      joinCommonColumnsFixture(false)
+          .withSql(sql)
+          .ok();
+    }
+
+    ImmutableList<String> columnNames2 = ImmutableList.of("DEPTNO", "deptno", "DeptNo");
+    for (String columnName : columnNames2) {
+      String sql =
+          String.format(Locale.ROOT, "select %s from S.EMP_BOTH join S.DEPT_BOTH using (%s)",
+              columnName,
+              columnName);
+      joinCommonColumnsFixture(true)
+          .withSql(sql)
+          .ok();
+    }
+
+    joinCommonColumnsFixture(true)
+        .withSql("select deptno,DeptNo,DEPTNO "
+            + "from S.EMP_BOTH join S.DEPT_BOTH using (deptno,DeptNo,DEPTNO)")
+        .ok();
+
+    joinCommonColumnsFixture(true)
+        .withSql("select ^dEptnO^ from S.EMP_BOTH join S.DEPT_BOTH using (deptno,DeptNo,DEPTNO)")
+        .fails("Column 'dEptnO' not found in any table; did you mean 'DEPTNO', 'DEPTNO'\\?");
+
+    for (int i = 0; i < columnNames2.size(); i++) {
+      String sql =
+          String.format(Locale.ROOT, "select %s from %s join %s using (%s)", columnNames2.get(i),
+          empTableNames.get(i),
+          deptTableNames.get(i),
+          columnNames2.get(i));
+      joinCommonColumnsFixture(true)
+          .withSql(sql)
+          .ok();
+    }
+
+
+    joinCommonColumnsFixture(true)
+        .withSql("select ^deptno^ from S.EMP_UPPER join S.DEPT_UPPER using (DEPTNO)")
+        .fails("Column 'deptno' not found in any table; did you mean 'DEPTNO', 'DEPTNO'\\?");
+
+    joinCommonColumnsFixture(true)
+        .withSql("select DEPTNO from S.EMP_UPPER join S.DEPT_UPPER using (^deptno^)")
+        .fails("Column 'deptno' not found in any table");
+
+    joinCommonColumnsFixture(true)
+        .withSql("select DEPTNO from S.EMP_UPPER join S.dept_lower using (^DEPTNO^)")
+        .fails("Column 'DEPTNO' not found in any table");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7051">[CALCITE-7051]
+   * JOIN with USING does not match the appropriate columns when caseSensitive is false</a>.
+   * select common columns in NATURAL JOIN*/
+  @Test void testNaturalJoinCommonColumn() {
+    ImmutableSet<String> columnNames = ImmutableSet.of("DEPTNO", "deptno", "DeptNo", "dEptNO");
+    ImmutableList<String> empTableNames =
+        ImmutableList.of("S.EMP_UPPER", "S.emp_lower", "S.Emp_Mixed");
+    ImmutableList<String> deptTableNames =
+        ImmutableList.of("S.DEPT_UPPER", "S.dept_lower", "S.Dept_Mixed");
+    Set<List<String>> cartesianedSet =
+        Sets.cartesianProduct(
+            columnNames,
+            ImmutableSet.copyOf(empTableNames),
+            ImmutableSet.copyOf(deptTableNames),
+            columnNames);
+    for (List<String> list : cartesianedSet) {
+      String sql =
+          String.format(Locale.ROOT, "select %s from %s natural join %s", list.get(0),
+          list.get(1),
+          list.get(2));
+      joinCommonColumnsFixture(false)
+          .withSql(sql)
+          .ok();
+    }
+
+    ImmutableList<String> columnNames2 = ImmutableList.of("DEPTNO", "deptno", "DeptNo");
+    for (String columnName : columnNames2) {
+      String sql =
+          String.format(Locale.ROOT, "select %s from S.EMP_BOTH natural join S.DEPT_BOTH",
+              columnName);
+      joinCommonColumnsFixture(true)
+          .withSql(sql)
+          .ok();
+    }
+    joinCommonColumnsFixture(true)
+        .withSql("select deptno,DeptNo,DEPTNO from S.EMP_BOTH natural join S.DEPT_BOTH")
+        .ok();
+    joinCommonColumnsFixture(true)
+        .withSql("select ^dEptnO^ from S.EMP_BOTH natural join S.DEPT_BOTH")
+        .fails("Column 'dEptnO' not found in any table; did you mean 'DEPTNO', 'DEPTNO'\\?");
+
+    for (int i = 0; i < columnNames2.size(); i++) {
+      String sql =
+          String.format(Locale.ROOT, "select %s from %s natural join %s", columnNames2.get(i),
+          empTableNames.get(i),
+          deptTableNames.get(i));
+      joinCommonColumnsFixture(true)
+          .withSql(sql)
+          .ok();
+    }
+    joinCommonColumnsFixture(true)
+        .withSql("select ^deptno^ from S.EMP_UPPER natural join S.DEPT_UPPER")
+        .fails("Column 'deptno' not found in any table; did you mean 'DEPTNO', 'DEPTNO'\\?");
+    // If case sensensitive, no common column in natural join
+    joinCommonColumnsFixture(true)
+        .withSql("select deptno,DEPTNO from S.EMP_UPPER natural join S.dept_lower")
+        .ok();
+  }
+
+  /** Mock catalog reader for registering tables with different case. */
+  private static class JoinCommonColumnsTestCatalogReader
+      extends MockCatalogReaderSimple {
+    JoinCommonColumnsTestCatalogReader(RelDataTypeFactory typeFactory,
+        boolean caseSensitive) {
+      super(typeFactory, caseSensitive);
+    }
+
+    public static @NonNull JoinCommonColumnsTestCatalogReader create(
+        RelDataTypeFactory typeFactory, boolean caseSensitive) {
+      return new JoinCommonColumnsTestCatalogReader(typeFactory, caseSensitive).init();
+    }
+
+    @Override public JoinCommonColumnsTestCatalogReader init() {
+      super.init();
+      MockSchema tSchema = new MockSchema("S");
+      registerSchema(tSchema);
+      registerDeptTable(tSchema, "DEPT_UPPER", "DEPTNO");
+      registerDeptTable(tSchema, "dept_lower", "deptno");
+      registerDeptTable(tSchema, "Dept_Mixed", "DeptNo");
+      registerDeptTable(tSchema, "DEPT_BOTH", "DEPTNO", "deptno", "DeptNo");
+      registerEmpTable(tSchema, "EMP_UPPER", "DEPTNO");
+      registerEmpTable(tSchema, "emp_lower", "deptno");
+      registerEmpTable(tSchema, "Emp_Mixed", "DeptNo");
+      registerEmpTable(tSchema, "EMP_BOTH", "DEPTNO", "deptno", "DeptNo");
+      return this;
+    }
+
+    private void registerDeptTable(MockSchema tSchema, String tableName, String... deptnoColNames) {
+      MockTable t = MockTable.create(this, tSchema, tableName, false, 4);
+      for (String deptnoColName : deptnoColNames) {
+        t.addColumn(deptnoColName, typeFactory.createSqlType(SqlTypeName.INTEGER));
+      }
+      t.addColumn("NAME", typeFactory.createSqlType(SqlTypeName.VARCHAR));
+      registerTable(t);
+    }
+
+    private void registerEmpTable(MockSchema tSchema, String tableName, String... deptnoColNames) {
+      MockTable t = MockTable.create(this, tSchema, tableName, false, 4);
+      for (String deptnoColName : deptnoColNames) {
+        t.addColumn(deptnoColName, typeFactory.createSqlType(SqlTypeName.INTEGER));
+      }
+      t.addColumn("EMPNO", typeFactory.createSqlType(SqlTypeName.VARCHAR));
+      t.addColumn("ENAME", typeFactory.createSqlType(SqlTypeName.INTEGER));
+      registerTable(t);
+    }
+  }
+
+  private SqlValidatorFixture joinCommonColumnsFixture(boolean caseSensitive) {
+    return fixture()
+        .withFactory(t -> t.withCatalogReader(JoinCommonColumnsTestCatalogReader::create))
+        .withCaseSensitive(caseSensitive)
+        .withValidatorIdentifierExpansion(true)
+        .withQuotedCasing(Casing.UNCHANGED)
+        .withUnquotedCasing(Casing.UNCHANGED);
   }
 
   @Test void testCrossJoinOnFails() {
