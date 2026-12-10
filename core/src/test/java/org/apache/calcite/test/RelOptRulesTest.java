@@ -9324,4 +9324,2552 @@ class RelOptRulesTest extends RelOptTestBase {
         .check();
   }
 
+  @Test void testLoptOptimizeJoinRulePrioritizeSelfJoin() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN)
+        .build();
+
+    sql("select e.empno from emp e"
+        + " inner join dept d on d.deptno = e.deptno"
+        + " inner join emp e2 on e.empno = e2.empno")
+        .withPre(program)
+        .withRule(CoreRules.MULTI_JOIN_OPTIMIZE)
+        .check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6788">[CALCITE-6788]
+   * LoptOptimizeJoinRule should be able to delegate costs to the planner</a>. */
+  @Test void testLoptOptimizeJoinRuleWithDefaultCost() {
+    // Use the default rule
+    checkLoptOptimizeJoinRule(CoreRules.MULTI_JOIN_OPTIMIZE);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6788">[CALCITE-6788]
+   * LoptOptimizeJoinRule should be able to delegate costs to the planner</a>. */
+  @Test void testLoptOptimizeJoinRuleWithSpecialCost() {
+    // Use an ad-hoc version of the rule that uses planner#getCost instead of mq#getCumulativeCost
+    checkLoptOptimizeJoinRule(LoptOptimizeJoinRule.Config.DEFAULT
+        .withCostFunction((c, r) -> c.getPlanner().getCost(r, c.getMetadataQuery()))
+        .toRule());
+  }
+
+  private void checkLoptOptimizeJoinRule(LoptOptimizeJoinRule rule) {
+    final HepProgram preProgram = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN)
+        .build();
+
+    final HepProgram program = HepProgram.builder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(rule)
+        .build();
+
+    // Special planner that artificially favors joins on the same table
+    final HepPlanner planner = new HepPlanner(program) {
+      @Override public RelOptCost getCost(RelNode rel, RelMetadataQuery mq) {
+        if (rel instanceof Join
+            && rel.getInput(0).stripped() instanceof TableScan
+            && rel.getInput(1).stripped() instanceof TableScan) {
+          TableScan left = (TableScan) rel.getInput(0).stripped();
+          TableScan right = (TableScan) rel.getInput(1).stripped();
+          if (left.getTable().equals(right.getTable())) {
+            // Tiny cost for self-joins
+            return getCostFactory().makeTinyCost();
+          }
+        }
+
+        // General case: just define a kind of cumulative cost based on the rowCount (to avoid
+        // the infinite costs from the Logical operators)
+        RelOptCost cost = new RelOptCostImpl(mq.getRowCount(rel));
+        for (RelNode input : rel.getInputs()) {
+          cost = cost.plus(getCost(input, mq));
+        }
+        return cost;
+      }
+    };
+
+    sql("select e1.empno from emp e1"
+        + " inner join dept d1 on d1.deptno = e1.deptno"
+        + " inner join emp e2 on e1.ename = e2.ename"
+        + " inner join dept d2 on d2.deptno = e1.deptno")
+        .withPre(preProgram)
+        .withPlanner(planner)
+        .check();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6874">[CALCITE-6874]
+   * FilterCalcMergeRule/ProjectCalcMergeRule should not merge a Filter/Project to Calc
+   * when it contains Subquery</a>. */
+  @Test void testFilterCalcMergeRule() {
+    final String sql = "select deptno from sales.emp where\n"
+        + "exists (select deptno from sales.emp where empno < 20)\n";
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .addRuleInstance(CoreRules.PROJECT_TO_CALC)
+        .build();
+    sql(sql)
+        .withPre(program)
+        .withRule(CoreRules.FILTER_CALC_MERGE)
+        .checkUnchanged();
+  }
+
+  @Test void testProjectCalcMergeRule() {
+    final String sql = "select exists (select deptno from sales.emp)\n"
+        + "from (select deptno from sales.emp where empno < 20)\n";
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .addRuleInstance(CoreRules.FILTER_TO_CALC)
+        .build();
+    sql(sql)
+        .withPre(program)
+        .withRule(CoreRules.PROJECT_CALC_MERGE)
+        .checkUnchanged();
+  }
+
+  /**
+   * Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6850">[CALCITE-6850]
+   * ProjectRemoveRule with two Projects
+   * does not keep field names from the top one</a>. */
+  @Test void testProjectRemoveRule() {
+    final Function<RelBuilder, RelNode> relFn = b -> {
+      RelNode r = b.scan("DEPT")
+          .project(
+              b.call(SqlStdOperatorTable.PLUS,
+              ImmutableList.of(b.field(0), b.literal(1))))
+          .build();
+      b.push(r);
+      return LogicalProject.create(r, ImmutableList.of(),
+          ImmutableList.of(b.field(0)),
+          ImmutableList.of("newAlias"), ImmutableSet.of());
+    };
+    HepProgramBuilder builder = new HepProgramBuilder();
+    builder.addRuleInstance(CoreRules.PROJECT_REMOVE);
+    HepPlanner planner =
+        new HepPlanner(builder.build(), null, true, null, RelOptCostImpl.FACTORY);
+    fixture().withRelBuilderConfig(a -> a.withBloat(-1))
+        .relFn(relFn).withPlanner(planner).check();
+  }
+
+  @Test void testChainJoinDphypJoinReorder() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp, emp_address, dept, dept_nested "
+        + "where emp.deptno + emp_address.empno = dept.deptno + dept_nested.deptno "
+        + "and emp.empno = emp_address.empno "
+        + "and dept.deptno = dept_nested.deptno")
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testStarJoinDphypJoinReorder() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp, emp_b, emp_address, dept, dept_nested "
+        + "where emp.empno = emp_b.empno "
+        + "and emp.empno = emp_address.empno "
+        + "and emp.deptno = dept.deptno "
+        + "and emp.deptno = dept_nested.deptno "
+        + "and emp_b.sal + emp_address.empno = dept.deptno + dept_nested.deptno")
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testCycleJoinDphypJoinReorder() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp, emp_b, dept, dept_nested "
+        + "where emp.empno = emp_b.empno "
+        + "and emp_b.deptno = dept.deptno "
+        + "and dept.name = dept_nested.name "
+        + "and dept_nested.deptno = emp.deptno "
+        + "and emp.sal + emp_b.sal = dept.deptno + dept_nested.deptno")
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  /**
+   * Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6836">[CALCITE-6836]
+   * Add Rule to convert INTERSECT to EXISTS</a>. */
+  @Test void testIntersectToExistsRuleOneField() {
+    String sql = "SELECT a.ename FROM emp AS a\n"
+        + "INTERSECT\n"
+        + "SELECT b.name FROM dept AS b";
+    sql(sql).withRule(CoreRules.INTERSECT_TO_EXISTS)
+        .check();
+  }
+
+  /**
+   * Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6836">[CALCITE-6836]
+   * Add Rule to convert INTERSECT to EXISTS</a>. */
+  @Test void testIntersectToExistsRulePrimaryKey() {
+    String sql = "SELECT a.empno FROM emp AS a\n"
+        + "INTERSECT\n"
+        + "SELECT b.empno FROM emp AS b";
+    sql(sql).withRule(CoreRules.INTERSECT_TO_EXISTS)
+        .check();
+  }
+
+  /**
+   * Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6836">[CALCITE-6836]
+   * Add Rule to convert INTERSECT to EXISTS</a>. */
+  @Test void testIntersectToExistsRuleMultiFields() {
+    String sql = "SELECT a.ename, a.job FROM emp AS a\n"
+        + "INTERSECT\n"
+        + "SELECT b.ename, b.job FROM emp AS b";
+    sql(sql).withRule(CoreRules.INTERSECT_TO_EXISTS)
+        .check();
+  }
+
+  /**
+   * Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6836">[CALCITE-6836]
+   * Add Rule to convert INTERSECT to EXISTS</a>. */
+  @Test void testIntersectToExistsRuleMultiIntersect() {
+    String sql = "SELECT a.ename FROM emp AS a\n"
+        + "INTERSECT\n"
+        + "SELECT b.name FROM dept AS b\n"
+        + "INTERSECT\n"
+        + "SELECT c.ename FROM emp AS c";
+    sql(sql).withRule(CoreRules.INTERSECT_TO_EXISTS)
+        .check();
+  }
+
+  /**
+   * Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6836">[CALCITE-6836]
+   * Add Rule to convert INTERSECT to EXISTS</a>. */
+  @Test void testIntersectToExistsRuleWithAll() {
+    String sql = "SELECT a.ename FROM emp AS a\n"
+        + "INTERSECT ALL\n"
+        + "SELECT b.name FROM dept AS b";
+    sql(sql).withRule(CoreRules.INTERSECT_TO_EXISTS)
+        .checkUnchanged();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6891">[CALCITE-6891]
+   * Implement IntersectReorderRule</a>. */
+  @Test void testIntersectReorderRule() {
+    final String sql = "select deptno from emp\n"
+        + "intersect\n"
+        + "select deptno from emp where deptno > 5\n";
+    sql(sql).withVolcanoPlanner(true, p -> {
+      p.addRule(CoreRules.INTERSECT_REORDER);
+      p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_INTERSECT_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_FILTER_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+    }).check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6891">[CALCITE-6891]
+   * Implement IntersectReorderRule</a>. */
+  @Test void testIntersectReorderRuleSameRowCount() {
+    final String sql = "select deptno from emp where deptno > 10\n"
+        + "intersect\n"
+        + "select deptno from emp where deptno > 5\n";
+    sql(sql).withVolcanoPlanner(true, p -> {
+      p.addRule(CoreRules.INTERSECT_REORDER);
+      p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_INTERSECT_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_FILTER_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+    }).check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6891">[CALCITE-6891]
+   * Implement IntersectReorderRule</a>. */
+  @Test void testIntersectReorderRuleAll() {
+    final String sql = "select deptno from emp\n"
+        + "intersect all\n"
+        + "select deptno from emp where deptno > 5\n";
+    sql(sql).withVolcanoPlanner(true, p -> {
+      p.addRule(CoreRules.INTERSECT_REORDER);
+      p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_INTERSECT_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_FILTER_RULE);
+      p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+    }).check();
+  }
+
+  @Test void testExpandFilterDisjunctionForTable() {
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.EXPAND_FILTER_DISJUNCTION_GLOBAL)
+        .build();
+
+    sql("select e.empno from emp as e, empnullables as en "
+        + "where e.empno = en.empno "
+        + "and "
+        + "( "
+        + "  (e.mgr > 100 and en.sal < 200) "
+        + "  or "
+        + "  e.comm < 50 "
+        + ") ")
+        .withPre(program)
+        .withRule(CoreRules.FILTER_INTO_JOIN)
+        .check();
+  }
+
+  @Test void testExpandJoinDisjunctionForTable() {
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.EXPAND_JOIN_DISJUNCTION_GLOBAL)
+        .build();
+
+    sql("select e.empno from emp as e inner join empnullables as en "
+        + "on e.empno = en.empno "
+        + "and "
+        + "( "
+        + "  (e.mgr > 100 and en.sal < 200) "
+        + "  or "
+        + "  (e.comm < 50 and en.deptno > 10) "
+        + ") ")
+        .withPre(program)
+        .withRule(CoreRules.JOIN_CONDITION_PUSH)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6973">[CALCITE-6973]
+   * Add rule for convert Minus to Filter</a>. */
+  @Test void testMinusToFilterRuleWithTwoFilters() {
+    final String sql = "SELECT mgr, comm FROM emp WHERE mgr = 12\n"
+        + "EXCEPT\n"
+        + "SELECT mgr, comm FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.MINUS_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7638">[CALCITE-7638]
+   * SetOpToFilterRule MINUS drops rows when right-side filters evaluate to UNKNOWN</a>. */
+  @Test void testMinusToFilterRuleWithNullableFilter() {
+    final String sql = "SELECT mgr, comm FROM empnullables WHERE mgr = 12\n"
+        + "EXCEPT\n"
+        + "SELECT mgr, comm FROM empnullables WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.MINUS_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6973">[CALCITE-6973]
+   * Add rule for convert Minus to Filter</a>. */
+  @Test void testMinusToFilterRuleWithOneFilter() {
+    final String sql = "SELECT mgr, comm FROM emp\n"
+        + "EXCEPT\n"
+        + "SELECT mgr, comm FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.MINUS_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testMinusToFilterRuleNWayWithMultiSources() {
+    final String sql = "SELECT deptno FROM emp WHERE deptno > 6\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM dept WHERE deptno > 8\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM emp WHERE deptno > 12\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM dept WHERE deptno > 10\n";
+    sql(sql)
+        .withPreRule(CoreRules.MINUS_MERGE, CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.MINUS_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testMinusToFilterRuleFourWayWithForSources() {
+    final String sql = "SELECT deptno FROM emp WHERE deptno = 12\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM dept WHERE deptno = 5\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM empnullables WHERE deptno = 6\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM deptnullables WHERE deptno = 10\n";
+    sql(sql)
+        .withPreRule(CoreRules.MINUS_MERGE, CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.MINUS_FILTER_TO_FILTER)
+        .checkUnchanged();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testMinusToFilterNWayWithSubquery() {
+    final String sql = "SELECT deptno FROM emp WHERE deptno > 12\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM dept WHERE deptno = 5\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM emp e1 WHERE EXISTS (\n"
+        + "    SELECT 1 FROM emp e2\n"
+        + "    WHERE e2.comm = e1.comm)\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM dept WHERE deptno = 10\n"
+        + "EXCEPT\n"
+        + "SELECT deptno FROM emp WHERE deptno > 20\n";
+    sql(sql)
+        .withPreRule(CoreRules.MINUS_MERGE, CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.MINUS_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testUnionToFilterRuleWithTwoFilters() {
+    final String sql = "SELECT mgr, comm FROM emp WHERE mgr = 12\n"
+        + "UNION\n"
+        + "SELECT mgr, comm FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.UNION_FILTER_TO_FILTER)
+        .check();
+  }
+
+  // If the PROJECT clause contains non-deterministic expressions,
+  // they will not be merged.
+  @Test void testUnionToFilterRuleWithNonDeterministicProject() {
+    final String sql = "SELECT mgr, comm, rand() FROM emp WHERE mgr = 12\n"
+        + "UNION\n"
+        + "SELECT mgr, comm, rand() FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.UNION_FILTER_TO_FILTER)
+        .checkUnchanged();
+  }
+
+  // If the projection contains a subquery, merging will not be performed.
+  @Test void testUnionToFilterRuleWithSubqueryProject() {
+    final String sql = "SELECT 1, (SELECT COUNT(*) FROM dept)\n"
+        + "FROM emp WHERE mgr = 12\n"
+        + "UNION\n"
+        + "SELECT 1, (SELECT COUNT(*) FROM dept)\n"
+        + "FROM emp WHERE comm = 5\n";
+
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.UNION_FILTER_TO_FILTER)
+        .checkUnchanged();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testUnionToFilterRuleWithOneFilter() {
+    final String sql = "SELECT mgr, comm FROM emp\n"
+        + "UNION\n"
+        + "SELECT mgr, comm FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.UNION_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testUnionToFilterRuleNWayWithMultiSources() {
+    final String sql = "SELECT deptno FROM emp WHERE deptno = 12\n"
+        + "UNION\n"
+        + "SELECT deptno FROM dept WHERE deptno = 5\n"
+        + "UNION\n"
+        + "SELECT deptno FROM emp WHERE deptno = 6\n"
+        + "UNION\n"
+        + "SELECT deptno FROM dept WHERE deptno = 10\n";
+    sql(sql)
+        .withPreRule(CoreRules.UNION_MERGE, CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.UNION_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testIntersectToFilterRuleWithTwoFilters() {
+    final String sql = "SELECT mgr, comm FROM emp WHERE mgr = 12\n"
+        + "INTERSECT\n"
+        + "SELECT mgr, comm FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.INTERSECT_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testIntersectToFilterRuleWithOneFilter() {
+    final String sql = "SELECT mgr, comm FROM emp\n"
+        + "INTERSECT\n"
+        + "SELECT mgr, comm FROM emp WHERE comm = 5\n";
+    sql(sql)
+        .withPreRule(CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.INTERSECT_FILTER_TO_FILTER)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7002">[CALCITE-7002]
+   * Create an optimization rule to eliminate UNION
+   * from the same source with different filters</a>. */
+  @Test void testIntersectToFilterRuleNWayWithMultiSources() {
+    final String sql = "SELECT deptno FROM emp WHERE deptno < 12\n"
+        + "INTERSECT\n"
+        + "SELECT deptno FROM dept WHERE deptno > 5\n"
+        + "INTERSECT\n"
+        + "SELECT deptno FROM emp WHERE deptno > 6\n"
+        + "INTERSECT\n"
+        + "SELECT deptno FROM dept WHERE deptno < 10\n";
+    sql(sql)
+        .withPreRule(CoreRules.INTERSECT_MERGE, CoreRules.PROJECT_FILTER_TRANSPOSE)
+        .withRule(CoreRules.INTERSECT_FILTER_TO_FILTER)
+        .check();
+  }
+
+  @Test void testExpandFilterDisjunctionForJoinInput() {
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.EXPAND_FILTER_DISJUNCTION_LOCAL)
+        .build();
+
+    sql("select e.empno from emp as e, empnullables as en, emp_b as eb\n"
+        + "where e.empno = en.empno and e.empno = eb.empno\n"
+        + "and\n"
+        + "(\n"
+        + "  (e.mgr > 100 and eb.sal < 200)\n"
+        + "  or\n"
+        + "  (en.comm < 50 and eb.deptno > 10)\n"
+        + ")")
+        .withPre(program)
+        .withRule(CoreRules.JOIN_CONDITION_PUSH, CoreRules.FILTER_INTO_JOIN)
+        .check();
+  }
+
+  @Test void testExpandJoinDisjunctionForJoinInput() {
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.EXPAND_JOIN_DISJUNCTION_LOCAL)
+        .build();
+
+    sql("select e.empno from emp as e inner join empnullables as en\n"
+        + " on e.empno = en.empno\n"
+        + " inner join emp_b as eb\n"
+        + " on e.empno = eb.empno and\n"
+        + "(\n"
+        + "  (e.mgr > 100 and eb.sal < 200)\n"
+        + "  or\n"
+        + "  (en.comm < 50 and eb.deptno > 10)\n"
+        + ")")
+        .withPre(program)
+        .withRule(CoreRules.JOIN_CONDITION_PUSH, CoreRules.FILTER_INTO_JOIN)
+        .check();
+  }
+
+  @Test void testAggregateMinMaxToLimitRule() {
+    final String sql = "select min(deptno), max(deptno) from emp";
+    sql(sql).withRule(CoreRules.AGGREGATE_MIN_MAX_TO_LIMIT)
+        .check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7643">[CALCITE-7643]
+   * AggregateMinMaxToLimitRule drops FILTER condition for filtered
+   * MIN/MAX aggregates</a>. */
+  @Test void testAggregateMinMaxToLimitRuleWithFilter() {
+    final String sql = "select min(v) filter (where p), max(v) filter (where p)\n"
+        + "from (values (10, false), (100, true), (200, true),\n"
+        + "    (300, false), (cast(null as integer), true)) as t(v, p)";
+    sql(sql)
+        .withRule(CoreRules.AGGREGATE_MIN_MAX_TO_LIMIT)
+        .check();
+  }
+
+  @Test void testOuterJoinForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp_address inner join emp on emp_address.empno = emp.empno "
+        + "left join dept on emp.deptno = dept.deptno "
+        + "inner join dept_nested on dept.deptno = dept_nested.deptno")
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testSemiJoinForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.PROJECT_MERGE)
+        .addRuleInstance(CoreRules.PROJECT_TO_SEMI_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from emp, emp_address, salgrade "
+        + "where emp_address.empno = emp.empno and emp.sal = salgrade.hisal "
+        + "and exists(select * from emp_b where emp_address.empno = emp_b.empno)")
+        .withExpand(true)
+        .withDecorrelate(true)
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testCartesianProductForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from emp_address, emp, emp_b, dept "
+        + "where emp_address.empno = emp.empno "
+        + "and dept.deptno = emp.deptno")
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testComplexPredicateForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp, emp_b, dept, dept_nested "
+        + "where emp.deptno + emp_b.empno = dept.deptno + dept_nested.deptno "
+        + "and (emp.empno = emp_b.empno or emp.ename = emp_b.ename) "
+        + "and sqrt(dept.deptno + dept_nested.deptno) > 2")
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testInnerLeftSemiJoinTypeForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.PROJECT_MERGE)
+        .addRuleInstance(CoreRules.PROJECT_TO_SEMI_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp_address inner join emp on emp_address.empno = emp.empno "
+        + "left join dept on emp.deptno = dept.deptno "
+        + "where exists(select * from dept_nested where dept.deptno = dept_nested.deptno)")
+        .withExpand(true)
+        .withDecorrelate(true)
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testLeftInnerSemiJoinTypeForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.PROJECT_MERGE)
+        .addRuleInstance(CoreRules.PROJECT_TO_SEMI_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp_address left join emp on emp_address.empno = emp.empno "
+        + "inner join dept on emp.deptno = dept.deptno "
+        + "where exists(select * from dept_nested where dept.deptno = dept_nested.deptno)")
+        .withExpand(true)
+        .withDecorrelate(true)
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  @Test void testFullLeftSemiJoinTypeForDphyp() {
+    HepProgram program = new HepProgramBuilder()
+        .addMatchOrder(HepMatchOrder.BOTTOM_UP)
+        .addRuleInstance(CoreRules.PROJECT_MERGE)
+        .addRuleInstance(CoreRules.PROJECT_TO_SEMI_JOIN)
+        .addRuleInstance(CoreRules.JOIN_TO_HYPER_GRAPH)
+        .build();
+
+    sql("select emp.empno from "
+        + "emp_address full join emp on emp_address.empno = emp.empno "
+        + "left join dept on emp.deptno = dept.deptno "
+        + "where exists(select * from dept_nested where dept.deptno = dept_nested.deptno)")
+        .withExpand(true)
+        .withDecorrelate(true)
+        .withPre(program)
+        .withRule(CoreRules.HYPER_GRAPH_OPTIMIZE, CoreRules.PROJECT_REMOVE, CoreRules.PROJECT_MERGE)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7047">[CALCITE-7047]
+   * Improve Volcano planner selection of sort conversion rules</a>. */
+  @Test void testLimitSortOnlyLimit() {
+    String sql = "select * from emp limit 10";
+    sql(sql)
+        .withVolcanoPlanner(false, p -> {
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7047">[CALCITE-7047]
+   * Improve Volcano planner selection of sort conversion rules</a>. */
+  @Test void testLimitSortOnlyOffset() {
+    String sql = "select * from emp offset 10";
+    sql(sql)
+        .withVolcanoPlanner(false, p -> {
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7047">[CALCITE-7047]
+   * Improve Volcano planner selection of sort conversion rules</a>. */
+  @Test void testLimitSortOnlyOrderBy() {
+    String sql = "select * from emp order by deptno";
+    sql(sql)
+        .withVolcanoPlanner(false, p -> {
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7047">[CALCITE-7047]
+   * Improve Volcano planner selection of sort conversion rules</a>. */
+  @Test void testLimitSortOrderByLimit() {
+    String sql = "select * from emp order by deptno limit 10";
+    sql(sql)
+        .withVolcanoPlanner(false, p -> {
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7047">[CALCITE-7047]
+   * Improve Volcano planner selection of sort conversion rules</a>. */
+  @Test void testLimitSortOrderByOffsetLimit() {
+    String sql = "select * from emp order by deptno limit 10 offset 5";
+    sql(sql)
+        .withVolcanoPlanner(false, p -> {
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7047">[CALCITE-7047]
+   * Improve Volcano planner selection of sort conversion rules</a>. */
+  @Test void testLimitSortOrderByOffset() {
+    String sql = "select * from emp order by deptno offset 5";
+    sql(sql)
+        .withVolcanoPlanner(false, p -> {
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7077">[CALCITE-7077]
+   * Implement a rule to rewrite FULL JOIN as LEFT JOIN and RIGHT JOIN</a>. */
+  @Test void testFullJoinToLeftAndRightJoin() {
+    final String query = "select * from emp e1\n"
+        + "full join emp e2\n"
+        + "on e1.sal = e2.sal and e1.mgr is null";
+    sql(query)
+        .withRule(CoreRules.FULL_TO_LEFT_AND_RIGHT_JOIN)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7077">[CALCITE-7077]
+   * Implement a rule to rewrite FULL JOIN as LEFT JOIN and RIGHT JOIN</a>. */
+  @Test void testFullJoinToLeftAndRightJoinNonDeterministic() {
+    final String query = "select * from emp e1\n"
+        + "full join emp e2\n"
+        + "on rand() > 0.5";
+    sql(query)
+        .withRule(CoreRules.FULL_TO_LEFT_AND_RIGHT_JOIN)
+        .checkUnchanged();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7086">[CALCITE-7086]
+   * Implement a rule that performs the inverse operation of AggregateCaseToFilterRule</a>. */
+  @Test void testAggregateFilterToCase() {
+    final String sql = "select coalesce(sum_match, 0) as sum0_match, sum_distinct_not_match,\n"
+        + " count_distinct_match, count_star_match from (\n"
+        + " select\n"
+        + " sum(sal) filter(where deptno = 10) as sum_match,\n"
+        + " sum(distinct empno) filter(where deptno = 20) as sum_distinct_not_match,\n"
+        + " count(distinct deptno) filter(where job = 'CLERK') as count_distinct_match,\n"
+        + " count(*) filter(where deptno = 40) as count_star_match\n"
+        + " from emp\n"
+        + " )";
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.PROJECT_AGGREGATE_MERGE)
+        .build();
+
+    sql(sql)
+        .withPre(program)
+        .withRule(CoreRules.AGGREGATE_FILTER_TO_CASE)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7104">[CALCITE-7104]
+   * Remove duplicate sort keys</a>. */
+  @Test void testSortRemoveDuplicateKeys() {
+    final String query = "select d1\n"
+        + " from (select deptno as d1, deptno as d2 from dept) as tmp\n"
+        + " order by d1, d2, d1 desc\n";
+    sql(query)
+        .withRule(CoreRules.SORT_REMOVE_DUPLICATE_KEYS)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7104">[CALCITE-7104]
+   * Remove duplicate sort keys</a>. */
+  @Test void testSortRemoveDuplicateKeysJoin() {
+    final String query = "select * from (select deptno as d1, deptno as d2 from emp) as t1\n"
+        + " join emp t2 on t1.d1 = t2.deptno order by t1.d1, t1.d2, t1.d1 DESC NULLS FIRST";
+    sql(query)
+        .withRule(CoreRules.SORT_REMOVE_DUPLICATE_KEYS)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7222">[CALCITE-7222]
+   * SortRemoveDuplicateKeysRule miss fetch and offset infomation</a>. */
+  @Test void testSortRemoveDuplicateKeysWithPK() {
+    final String query = "select * from (select empno as a, deptno as b from emp) t"
+        + " order by a, b limit 1 offset 2";
+    sql(query)
+        .withRule(CoreRules.SORT_REMOVE_DUPLICATE_KEYS)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7222">[CALCITE-7222]
+   * SortRemoveDuplicateKeysRule miss fetch and offset infomation</a>. */
+  @Test void testSortRemoveDuplicateKeysWithLimit() {
+    final String query = "select * from (select empno as a, empno as b from emp) t"
+        + " order by a, b limit 1 offset 2";
+    sql(query)
+        .withRule(CoreRules.SORT_REMOVE_DUPLICATE_KEYS)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7116">[CALCITE-7116]
+   * Optimize queries with GROUPING SETS by converting them
+   * into equivalent UNION ALL of GROUP BY operations</a>. */
+  @Test void testAggregateGroupingSetsToUnionRule() {
+    final String sql = "SELECT deptno, job, sal, SUM(comm)\n"
+        + "FROM emp\n"
+        + "GROUP BY GROUPING SETS ((deptno, job), (deptno, sal))";
+    sql(sql)
+        .withRule(CoreRules.AGGREGATE_GROUPING_SETS_TO_UNION)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7116">[CALCITE-7116]
+   * Optimize queries with GROUPING SETS by converting them
+   * into equivalent UNION ALL of GROUP BY operations</a>. */
+  @Test void testAggregateGroupingSetsToUnionRuleGroupingGrouId() {
+    final String sql = "SELECT deptno, job, sal, SUM(comm),\n"
+        + " GROUPING(deptno) AS deptno_flag,\n"
+        + " GROUPING(job) AS job_flag,\n"
+        + " GROUPING(sal) AS sal_flag,\n"
+        + " GROUPING(deptno, sal) AS deptno_sal_flag,\n"
+        + " GROUP_ID() AS group_id\n"
+        + "FROM emp\n"
+        + "GROUP BY GROUPING SETS ((deptno, job),(deptno, job, sal),(deptno, sal))";
+
+    HepProgram program = new HepProgramBuilder()
+        .addRuleInstance(CoreRules.AGGREGATE_GROUPING_SETS_TO_UNION)
+        .build();
+
+    sql(sql)
+        .withProgram(program)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7242">[CALCITE-7242]
+   * Implement a rule to eliminate LITERAL_AGG so that other databases can handle it</a>. */
+  @Test void testAggregateRemoveLiteralAggRuleWithAnySubQuery() {
+    final String sql = "select deptno, name = ANY (\n"
+        + "  select mgr from emp)\n"
+        + "from dept";
+    sql(sql)
+        .withSubQueryRules()
+        .withLateDecorrelate(true)
+        .withAfter((fixture, rel) -> applyAggregateRemoveLiteralAggRule(rel))
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7242">[CALCITE-7242]
+   * Implement a rule to eliminate LITERAL_AGG so that other databases can handle it</a>. */
+  @Test void testAggregateRemoveLiteralAggRuleWithInSubQuery() {
+    final String sql = "select empno\n"
+        + "from sales.emp\n"
+        + "where deptno in (select deptno from sales.emp where empno < 20)\n"
+        + "or emp.sal < 100";
+    sql(sql)
+        .withSubQueryRules()
+        .withLateDecorrelate(true)
+        .withAfter((fixture, rel) -> applyAggregateRemoveLiteralAggRule(rel))
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7242">[CALCITE-7242]
+   * Implement a rule to eliminate LITERAL_AGG so that other databases can handle it</a>. */
+  @Test void testAggregateRemoveLiteralAggRuleWithRegularAggCall() {
+    final Function<RelBuilder, RelNode> relFn = b -> b
+        .scan("EMP")
+        .aggregate(b.groupKey("DEPTNO"),
+            b.count().as("c"),
+            b.literalAgg(true).as("i"))
+        .build();
+    relFn(relFn)
+        .withRule(CoreRules.AGGREGATE_REMOVE_LITERAL_AGG)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7242">[CALCITE-7242]
+   * Implement a rule to eliminate LITERAL_AGG so that other databases can handle it</a>. */
+  @Test void testAggregateRemoveLiteralAggRuleWithEmptyInput() {
+    final Function<RelBuilder, RelNode> relFn = b -> {
+      final RelBuilder builder =
+          RelBuilderTest.createBuilder(c -> c.withAggregateUnique(true));
+      return builder
+          .scan("EMP")
+          .empty()
+          .aggregate(builder.groupKey("DEPTNO"),
+              builder.literalAgg(true).as("i"))
+          .build();
+    };
+    relFn(relFn)
+        .withRule(CoreRules.AGGREGATE_REMOVE_LITERAL_AGG)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7242">[CALCITE-7242]
+   * Implement a rule to eliminate LITERAL_AGG so that other databases can handle it</a>. */
+  @Test void testAggregateRemoveLiteralAggRuleWithOnlyLiteralAgg() {
+    final Function<RelBuilder, RelNode> relFn = b -> b
+        .scan("EMP")
+        .aggregate(b.groupKey(),
+            b.literalAgg(true).as("i"))
+        .build();
+    relFn(relFn)
+        .withRule(CoreRules.AGGREGATE_REMOVE_LITERAL_AGG)
+        .check();
+  }
+
+  private static RelNode applyAggregateRemoveLiteralAggRule(RelNode rel) {
+    final HepProgram program = HepProgram.builder()
+        .addRuleInstance(CoreRules.AGGREGATE_REMOVE_LITERAL_AGG)
+        .build();
+    final HepPlanner hep = new HepPlanner(program);
+    hep.setRoot(rel);
+    return hep.findBestExp();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7178">[CALCITE-7178]
+   * FETCH and OFFSET in EnumerableMergeUnionRule do not support BIGINT</a>. */
+  @Test void testEnumerableMergeUnionRule() {
+    final String sql = "SELECT deptno, job, sal\n"
+        + "FROM emp\n"
+        + "UNION ALL\n"
+        + "SELECT deptno, job, sal\n"
+        + "FROM emp order by deptno limit 3000000000 offset 2500000000";
+    sql(sql)
+        .withPreRule(CoreRules.SORT_PROJECT_TRANSPOSE)
+        .withVolcanoPlanner(false, p -> {
+          p.addRelTraitDef(RelCollationTraitDef.INSTANCE);
+          p.addRule(EnumerableRules.ENUMERABLE_MERGE_UNION_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_SORT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_LIMIT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_PROJECT_RULE);
+          p.addRule(EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7265">[CALCITE-7265]
+   * Verify that relFn works with VolcanoPlanner</a>. */
+  @Test void testRelFnWithVolcanoPlanner() {
+    final Function<RelBuilder, RelNode> relFn = b ->
+        b.scan("EMP")
+            .filter(
+                b.call(SqlStdOperatorTable.GREATER_THAN,
+                    b.field("SAL"),
+                    b.literal(2000)))
+            .build();
+
+    relFn(relFn)
+        .withVolcanoPlanner(false, p -> {
+          RelOptUtil.registerDefaultRules(p, false, false);
+        })
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7031">[CALCITE-7031]
+   * Implement the general decorrelation algorithm (Neumann & Kemper)</a>. */
+  @Test void testTopDownGeneralDecorrelateForFilterExists() {
+    final String sql = "select empno from emp where "
+        + "exists(select * from dept where dept.deptno = emp.deptno)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7592">[CALCITE-7592]
+   * Add expression support for FETCH</a>. */
+  @Test void testNondeterministicFetchPreventsDecorrelation() {
+    checkNondeterministicFetchPreventsDecorrelation(false);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7592">[CALCITE-7592]
+   * Add expression support for FETCH</a>. */
+  @Test void testNondeterministicFetchPreventsTopDownDecorrelation() {
+    checkNondeterministicFetchPreventsDecorrelation(true);
+  }
+
+  private void checkNondeterministicFetchPreventsDecorrelation(boolean enableTopDown) {
+    final String sql = "select t.deptno, e.ename\n"
+        + "from (select distinct deptno from emp) t,\n"
+        + "lateral (select ename from emp\n"
+        + "  where emp.deptno = t.deptno\n"
+        + "  order by sal\n"
+        + "  fetch next (rand_integer(2) + 1) rows only) e";
+
+    final RelOptFixture fixture = sql(sql)
+        .withRule() // empty program
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(enableTopDown);
+    if (enableTopDown) {
+      fixture.check();
+    } else {
+      fixture.checkUnchanged();
+    }
+  }
+
+  @Test void testTopDownGeneralDecorrelateForFilterSome() {
+    final String sql = "select empno from emp where "
+        + "empno > SOME(select empno from emp_b where emp.ename = emp_b.ename)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForFilterNotIn() {
+    final String sql = "select empno from emp where "
+            + "empno not in (select empno from emp_b where emp.ename = emp_b.ename)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForFilterNotExists() {
+    final String sql = "select empno from emp where "
+            + "not exists(select * from emp_b where emp.ename = emp_b.ename)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForFilterScalar() {
+    final String sql = "select empno from emp where "
+        + "sal > (select avg(sal) from emp_b where emp.ename = emp_b.ename)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithSetOp() {
+    final String sql = "select empno, (select sum(deptno) from ("
+        + "select deptno from emp_b where emp.empno = emp_b.empno "
+        + "union all select deptno from empnullables where emp.empno = empnullables.empno))"
+        + " from emp";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithJoin() {
+    final String sql = "select empno from emp where sal > SOME("
+        + "select sal from empnullables, (select empno from emp_b where emp.deptno = emp_b.deptno)"
+        + " b where empnullables.empno = b.empno)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForCountScalar() {
+    final String sql = "select deptno, "
+        + "(select count(empno) from emp where dept.deptno = emp.deptno) from dept";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForProjectScalar() {
+    final String sql = "SELECT empno, sal + "
+        + "(SELECT avg(sal) FROM empdefaults where emp.deptno = empdefaults.deptno) "
+        + "FROM emp";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForProjectExists() {
+    final String sql = "SELECT dept.deptno, EXISTS ( SELECT 1 FROM emp e "
+        + "WHERE e.deptno = dept.deptno ) AS has_employees FROM dept";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForProjectIn() {
+    final String sql = "SELECT emp.deptno, emp.deptno IN (SELECT dept.deptno FROM dept "
+        + "where dept.deptno < emp.empno ) FROM emp";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForLateralJoin() {
+    final String sql = "select empno from emp,\n"
+        + " LATERAL (select * from dept where emp.deptno = dept.deptno)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForTwoLevelCorrelate() {
+    final String sql = "select empno from emp where "
+        + "exists(select * from emp_b where emp.ename = emp_b.ename and "
+        + "exists(select * from empnullables where emp.empno = empnullables.empno and "
+        + "emp_b.deptno = empnullables.deptno))";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForTwoLevelCorrelate2() {
+    final String sql = "select empno from emp where "
+        + "exists(select * from emp_b where emp.ename = emp_b.ename and "
+        + "exists(select * from empnullables where emp.empno = empnullables.empno))";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForTwoLevelCorrelate3() {
+    final String sql = "SELECT deptno FROM emp e WHERE EXISTS (SELECT * FROM dept d WHERE EXISTS "
+        + "(SELECT * FROM bonus ea WHERE ea.ENAME = e.ENAME AND d.deptno = e.deptno))";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8010">[CALCITE-8010]
+   * TopDownGeneralDecorrelator does not decorrelate a nested sub-query that uses
+   * only the variables of its direct parent</a>. */
+  @Test void testTopDownGeneralDecorrelateForTwoLevelCorrelate4() {
+    checkTopDownGeneralDecorrelateForTwoLevelCorrelate4(
+        CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8010">[CALCITE-8010]
+   * TopDownGeneralDecorrelator does not decorrelate a nested sub-query that uses
+   * only the variables of its direct parent</a>. */
+  @Test void testTopDownGeneralDecorrelateForTwoLevelCorrelate5() {
+    checkTopDownGeneralDecorrelateForTwoLevelCorrelate4(
+        CoreRules.FILTER_SUB_QUERY_TO_CORRELATE);
+  }
+
+  private void checkTopDownGeneralDecorrelateForTwoLevelCorrelate4(
+      RelOptRule subQueryRule) {
+    final String sql = "select deptno from dept d where "
+        + "exists(select * from emp e where e.deptno = d.deptno and "
+        + "exists(select * from emp e2 where e2.mgr = e.empno))";
+
+    sql(sql)
+        .withRule(subQueryRule, CoreRules.PROJECT_MERGE, CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForCannotRemoveD() {
+    final String sql = "select empno from emp where "
+        + "exists(select * from empnullables where emp.deptno > empnullables.deptno)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithSort() {
+    final String sql = "select empno from emp where "
+        + "sal > SOME(select sal from emp_b where emp.deptno = emp_b.deptno "
+        + "order by emp_b.sal limit 5)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7662">[CALCITE-7662]
+   * Add expression support for OFFSET</a>. */
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithOffsetExpression() {
+    final String sql = "select empno from emp where "
+        + "sal > SOME(select sal from emp_b where emp.deptno = emp_b.deptno "
+        + "order by emp_b.sal offset 1 + 1 rows "
+        + "fetch next (1 + 1) rows only)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithCube() {
+    final String sql = "select empno from emp where "
+        + "sal < SOME(select avg(sal) from emp_b where emp.job = emp_b.job group by cube(deptno))";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7396">[CALCITE-7396]
+   * PruneEmptyRules does not support LEFT_MARK JOIN</a>. */
+  @Test void testPruneEmptyRuleForLeftMarkJoin() {
+    final String sql = "select * from dept"
+        + " where deptno not in (select deptno from emp where false)";
+
+    sql(sql)
+        .withPreRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.FILTER_REDUCE_EXPRESSIONS,
+            PruneEmptyRules.PROJECT_INSTANCE)
+        .withRule(PruneEmptyRules.JOIN_RIGHT_INSTANCE)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7395">[CALCITE-7395]
+   * ProjectMergeRule incorrectly merges PROJECTs with correlation variables</a>. */
+  @Test void testProjectMergeRuleWithCorrelation() {
+    final String sql = "SELECT ARRAY(SELECT y + 1 FROM UNNEST(s.x) y)\n"
+        + "FROM (SELECT ARRAY[1,2,3] as x) s";
+
+    sql(sql)
+        .withRule(CoreRules.PROJECT_MERGE)
+        .checkUnchanged();
+  }
+
+  /** Converts {@code sql} to a plan that keeps its sub-queries. */
+  private static RelNode toRelWithSubQueries(String sql) {
+    return Fixtures.forSqlToRel().withSql(sql)
+        .withExpand(false).withDecorrelate(false).toRel();
+  }
+
+  /** Fires {@code rule} on {@code rel}, and describes each match of the
+   * operands of the rule: the matched relational expressions, and whether
+   * {@link RelOptRule#matches} accepted them. A relational expression that
+   * declares variables shows them, for example {@code LogicalFilter[$cor0]}. */
+  private static String describeMatches(RelNode rel, RelOptRule rule) {
+    final MockRelOptPlanner planner = new MockRelOptPlanner(Contexts.empty());
+    planner.addRule(rule);
+    planner.setRoot(rel);
+    planner.findBestExp();
+    final List<String> list = new ArrayList<>();
+    for (Pair<List<RelNode>, Boolean> match : planner.getMatches()) {
+      final List<String> rels =
+          Util.transform(match.left, r -> r.getRelTypeName()
+              + (r.getVariablesSet().isEmpty() ? "" : r.getVariablesSet()));
+      list.add(rels + (match.right ? " accepted" : " rejected"));
+    }
+    return String.join("; ", list);
+  }
+
+  /** As {@link #describeMatches(RelNode, RelOptRule)}, for the plan of
+   * {@code sql}, with sub-queries kept. */
+  private static String describeMatches(String sql, RelOptRule rule) {
+    return describeMatches(toRelWithSubQueries(sql), rule);
+  }
+
+  /** Returns {@code EXISTS (SELECT * FROM dept
+   * WHERE dept.deptno = v.key)}. */
+  private static RexNode existsDept(RelBuilder b, RexCorrelVariable v,
+      String key) {
+    return b.exists(b2 -> b2.scan("DEPT")
+        .filter(b2.equals(b2.field("DEPTNO"), b2.field(v, key)))
+        .build());
+  }
+
+  /** Adds a Filter that declares {@code $cor0} above the rows on top of the
+   * stack: {@code value > 5 AND EXISTS (SELECT * FROM dept
+   * WHERE dept.deptno = $cor0.key)}. */
+  private static RelBuilder filterWithVariable(RelBuilder b, String key,
+      String value) {
+    final Holder<RexCorrelVariable> v = Holder.empty();
+    b.variable(v::set);
+    final RexNode exists = existsDept(b, v.get(), key);
+    return b.filter(ImmutableSet.of(v.get().id),
+        b.greaterThan(b.field(value), b.literal(5)), exists);
+  }
+
+  /** As {@link #filterWithVariable(RelBuilder, String, String)}, for EMP
+   * rows: {@code sal > 5 AND EXISTS (SELECT * FROM dept
+   * WHERE dept.deptno = $cor0.deptno)}. */
+  private static RelBuilder filterWithVariable(RelBuilder b) {
+    return filterWithVariable(b, "DEPTNO", "SAL");
+  }
+
+  /** Adds a Project that declares {@code $cor0} above the rows on top of
+   * the stack: {@code SELECT key, value, EXISTS (SELECT * FROM dept
+   * WHERE dept.deptno = $cor0.key) AS b}. */
+  private static RelBuilder projectWithVariable(RelBuilder b, String key,
+      String value) {
+    final Holder<RexCorrelVariable> v = Holder.empty();
+    b.variable(v::set);
+    final RexNode exists = existsDept(b, v.get(), key);
+    return b.project(ImmutableList.of(b.field(key), b.field(value), exists),
+        ImmutableList.of(key, value, "B"), false,
+        ImmutableSet.of(v.get().id));
+  }
+
+  /** Pushes the EMP rows with {@code SUM(sal) OVER (PARTITION BY deptno)},
+   * computed by a Window. */
+  private static RelBuilder empWithWindow(RelBuilder b) {
+    b.scan("EMP");
+    final List<RexNode> fields = new ArrayList<>(b.fields());
+    fields.add(
+        b.aggregateCall(SqlStdOperatorTable.SUM, b.field("SAL"))
+            .over().partitionBy(b.field("DEPTNO")).toRex());
+    final HepPlanner planner =
+        new HepPlanner(HepProgram.builder()
+            .addRuleInstance(CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW)
+            .build());
+    planner.setRoot(b.project(fields).build());
+    return b.push(planner.findBestExp());
+  }
+
+  /** Joins the two inputs on top of the stack, which have DEPTNO and ENAME
+   * on the left, and DEPTNO and DNAME on the right. The condition declares
+   * {@code $cor0}, for the joined row:
+   * {@code left.deptno = right.deptno AND EXISTS (SELECT * FROM bonus
+   * WHERE bonus.job = $cor0.dname AND bonus.ename = $cor0.ename)}. */
+  private static RelBuilder joinWithVariable(RelBuilder b,
+      JoinRelType joinType) {
+    final CorrelationId id = b.getCluster().createCorrel();
+    final RelDataType joinedRow =
+        SqlValidatorUtil.deriveJoinRowType(b.peek(1).getRowType(),
+            b.peek(0).getRowType(), JoinRelType.INNER, b.getTypeFactory(),
+            null, ImmutableList.of());
+    final RexBuilder rexBuilder = b.getRexBuilder();
+    final RexNode v = rexBuilder.makeCorrel(joinedRow, id);
+    final RexNode exists =
+        b.exists(b2 -> b2.scan("BONUS")
+            .filter(
+                b2.equals(b2.field("JOB"),
+                    rexBuilder.makeFieldAccess(v, "DNAME", true)),
+                b2.equals(b2.field("ENAME"),
+                    rexBuilder.makeFieldAccess(v, "ENAME", true)))
+            .build());
+    return b.join(joinType,
+        b.and(b.equals(b.field(2, 0, "DEPTNO"), b.field(2, 1, "DEPTNO")),
+            exists),
+        ImmutableSet.of(id));
+  }
+
+  /** Pushes a MultiJoin of EMP and DEPT. */
+  private static RelBuilder empDeptMultiJoin(RelBuilder b) {
+    final RelNode join = b.scan("EMP").scan("DEPT")
+        .join(JoinRelType.INNER,
+            b.equals(b.field(2, 0, "DEPTNO"), b.field(2, 1, "DEPTNO")))
+        .build();
+    final HepPlanner planner =
+        new HepPlanner(HepProgram.builder()
+            .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN).build());
+    planner.setRoot(join);
+    return b.push(planner.findBestExp());
+  }
+
+  /** Pushes EMP LEFT MARK JOIN DEPT ON emp.deptno = dept.deptno. */
+  private static RelBuilder empDeptMarkJoin(RelBuilder b) {
+    return b.scan("EMP").scan("DEPT")
+        .join(JoinRelType.LEFT_MARK,
+            b.equals(b.field(2, 0, "DEPTNO"), b.field(2, 1, "DEPTNO")));
+  }
+
+  /** Returns the marker field of the LEFT MARK join on top of the stack. */
+  private static RexNode marker(RelBuilder b) {
+    return b.field(b.peek().getRowType().getFieldCount() - 1);
+  }
+
+  /** Returns a RelBuilder whose schema has the scott tables and BEATLES, a
+   * table that accepts filters and projects. */
+  private static RelBuilder builderWithFilterableTable() {
+    final SchemaPlus scott =
+        CalciteAssert.addSchema(Frameworks.createRootSchema(true),
+            CalciteAssert.SchemaSpec.SCOTT);
+    scott.add("BEATLES",
+        new ScannableTableTest.BeatlesProjectableFilterableTable(
+            new StringBuilder(), false));
+    return RelBuilder.create(
+        Frameworks.newConfigBuilder().defaultSchema(scott).build());
+  }
+
+  /** Test cases of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7966">[CALCITE-7966]
+   * Many optimizer rules produce invalid plans when a Project, Filter or Join
+   * has a correlated sub-query</a>.
+   *
+   * <p>In each query, a Filter declares {@code $cor0}, the variable of the
+   * EXISTS sub-query. Each rule matches the Filter, and rejects it. */
+  @Test void testRulesRejectFilterWithVariable() {
+    final String exists =
+        "exists (select 1 from dept d where d.deptno = t.deptno)";
+
+    final String filterOnScan = "select t.ename from emp t where " + exists;
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.PROJECT_FILTER_TRANSPOSE,
+            CoreRules.PROJECT_FILTER_TRANSPOSE_WHOLE_EXPRESSIONS,
+            CoreRules.PROJECT_FILTER_TRANSPOSE_WHOLE_PROJECT_EXPRESSIONS)) {
+      assertThat(describeMatches(filterOnScan, rule),
+          is("[LogicalProject, LogicalFilter[$cor0]] rejected"));
+    }
+
+    // FILTER_PROJECT_TRANSPOSE does not match a Filter that contains a
+    // correlation variable; this rule has no such operand predicate
+    final RelOptRule filterProjectTranspose =
+        FilterProjectTransposeRule.Config.DEFAULT
+            .withOperandFor(Filter.class, f -> true, Project.class, p -> true)
+            .toRule();
+    final String filterOnProject =
+        "select * from (select ename, deptno from emp) t where " + exists;
+    assertThat(describeMatches(filterOnProject, filterProjectTranspose),
+        is("[LogicalFilter[$cor0], LogicalProject] rejected"));
+
+    final String filterOnAggregate = "select * from (\n"
+        + "  select deptno, count(*) as c from emp group by deptno) t\n"
+        + "where " + exists;
+    assertThat(
+        describeMatches(filterOnAggregate,
+            CoreRules.FILTER_AGGREGATE_TRANSPOSE),
+        is("[LogicalFilter[$cor0], LogicalAggregate] rejected"));
+
+    final String filterOnUnion = "select * from (\n"
+        + "  select deptno from emp union all select deptno from dept) t\n"
+        + "where " + exists;
+    assertThat(
+        describeMatches(filterOnUnion, CoreRules.FILTER_SET_OP_TRANSPOSE),
+        is("[LogicalFilter[$cor0], LogicalUnion] rejected"));
+
+    // The input has only rows with "sal > 1000", so the rule can simplify
+    // "t.sal > 500" to TRUE. It rejects the Filter with the variable, and
+    // accepts the Filter below it.
+    final String reducible = "select t.ename\n"
+        + "from (select * from emp where sal > 1000) t\n"
+        + "where t.sal > 500 and " + exists;
+    assertThat(
+        describeMatches(reducible, CoreRules.FILTER_REDUCE_EXPRESSIONS),
+        is("[LogicalFilter[$cor0]] rejected; [LogicalFilter] accepted"));
+
+    // The rule can push "t.sal > 5" into the left input of the Correlate,
+    // but the EXISTS stays above it
+    final String filterOnCorrelate = "select * from emp t,\n"
+        + "  lateral (select * from bonus b where b.ename = t.ename)\n"
+        + "where t.sal > 5 and " + exists;
+    assertThat(describeMatches(filterOnCorrelate, CoreRules.FILTER_CORRELATE),
+        is("[LogicalFilter[$cor1], LogicalCorrelate[$cor0]] rejected"));
+
+    // "tfrt" is a table function of MockSqlOperatorTable
+    final String filterOnTableFunction = "select *\n"
+        + "from table(tfrt(cursor(select name from dept))) t\n"
+        + "where exists (select 1 from emp e where e.ename = t.name)";
+    assertThat(
+        describeMatches(filterOnTableFunction,
+            CoreRules.FILTER_TABLE_FUNCTION_TRANSPOSE),
+        is("[LogicalFilter[$cor0], LogicalTableFunctionScan] rejected"));
+  }
+
+  /** Test cases of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7966">[CALCITE-7966]
+   * Many optimizer rules produce invalid plans when a Project, Filter or Join
+   * has a correlated sub-query</a>.
+   *
+   * <p>As {@link #testRulesRejectFilterWithVariable()}, for plans that SQL
+   * does not produce, such as a Filter directly above another Filter or
+   * above a Sort without LIMIT. In each plan, a Filter declares
+   * {@code $cor0}, except in one plan where the Filter has an uncorrelated
+   * sub-query. Each rule matches the Filter, and rejects it. */
+  @Test void testRulesRejectFilterWithVariableInBuiltPlan() {
+    final RelNode filterOnFilter =
+        relFn(b ->
+            filterWithVariable(
+                b.scan("EMP")
+                    .filter(b.greaterThan(b.field("EMPNO"), b.literal(0))))
+                .build()).toRel();
+    assertThat(describeMatches(filterOnFilter, CoreRules.FILTER_MERGE),
+        is("[LogicalFilter[$cor0], LogicalFilter] rejected"));
+
+    final RelNode filterUnderFilter =
+        relFn(b ->
+            filterWithVariable(b.scan("EMP"))
+                .filter(b.greaterThan(b.field("EMPNO"), b.literal(0)))
+                .build()).toRel();
+    assertThat(describeMatches(filterUnderFilter, CoreRules.FILTER_MERGE),
+        is("[LogicalFilter, LogicalFilter[$cor0]] rejected"));
+
+    final RelNode filterOnSort =
+        relFn(b -> filterWithVariable(b.scan("EMP").sort(0)).build()).toRel();
+    assertThat(describeMatches(filterOnSort, CoreRules.FILTER_SORT_TRANSPOSE),
+        is("[LogicalFilter[$cor0], LogicalSort] rejected"));
+
+    final RelNode filterOnSample =
+        relFn(b ->
+            filterWithVariable(
+                b.scan("EMP").sample(true, new BigDecimal("0.5"), null))
+                .build()).toRel();
+    assertThat(
+        describeMatches(filterOnSample, CoreRules.FILTER_SAMPLE_TRANSPOSE),
+        is("[LogicalFilter[$cor0], Sample] rejected"));
+
+    final RelNode aggregateOnFilter =
+        relFn(b ->
+            filterWithVariable(b.scan("EMP"))
+                .aggregate(b.groupKey(), b.countStar("C"))
+                .build()).toRel();
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.AGGREGATE_FILTER_TRANSPOSE,
+            CoreRules.AGGREGATE_FILTER_TO_FILTERED_AGGREGATE)) {
+      assertThat(describeMatches(aggregateOnFilter, rule),
+          is("[LogicalAggregate, LogicalFilter[$cor0]] rejected"));
+    }
+
+    // The right input of a Correlate is a Filter that declares $cor1, for
+    // an inner EXISTS, and also compares an expression to $cor0, the
+    // variable of the Correlate. RelDecorrelator sees this shape when a
+    // nested sub-query has not been removed yet.
+    final RelNode correlateOnFilter =
+        relFn(b -> {
+          b.scan("EMP");
+          final Holder<RexCorrelVariable> v0 = Holder.empty();
+          b.variable(v0::set);
+          b.scan("DEPT");
+          final Holder<RexCorrelVariable> v1 = Holder.empty();
+          b.variable(v1::set);
+          final RexNode exists =
+              b.exists(b2 -> b2.scan("BONUS")
+                  .filter(
+                      b2.equals(b2.field("JOB"),
+                          b2.field(v1.get(), "DNAME")))
+                  .build());
+          final RexNode deptnoPlusOne =
+              b.call(SqlStdOperatorTable.PLUS, b.field("DEPTNO"),
+                  b.literal(1));
+          return b.filter(ImmutableSet.of(v1.get().id),
+                  b.equals(deptnoPlusOne, b.field(v0.get(), "DEPTNO")),
+                  exists)
+              .correlate(JoinRelType.SEMI, v0.get().id,
+                  b.field(2, 0, "DEPTNO"))
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(correlateOnFilter,
+            FilterFlattenCorrelatedConditionRule.Config.DEFAULT.toRule()),
+        is("[LogicalFilter[$cor1]] rejected"));
+
+    final RelNode filterOnWindow =
+        relFn(b -> filterWithVariable(empWithWindow(b)).build()).toRel();
+    assertThat(
+        describeMatches(filterOnWindow, CoreRules.FILTER_WINDOW_TRANSPOSE),
+        is("[LogicalFilter[$cor0], LogicalWindow] rejected"));
+
+    // BEATLES accepts filters, so the rule could push the condition into
+    // the scan
+    final RelBuilder builder = builderWithFilterableTable();
+    final RelNode filterOnFilterableScan =
+        filterWithVariable(builder.scan("BEATLES"), "i", "k").build();
+    assertThat(describeMatches(filterOnFilterableScan, CoreRules.FILTER_SCAN),
+        is("[LogicalFilter[$cor0], LogicalTableScan] rejected"));
+
+    // The rule also rejects an uncorrelated sub-query: in the filters of the
+    // scan, sub-query removal could not find it
+    final RelNode filterWithSubQueryOnFilterableScan =
+        builder.scan("BEATLES")
+            .filter(builder.exists(b2 -> b2.scan("DEPT").build()))
+            .build();
+    assertThat(
+        describeMatches(filterWithSubQueryOnFilterableScan,
+            CoreRules.FILTER_SCAN),
+        is("[LogicalFilter, LogicalTableScan] rejected"));
+
+    // A converter rule. Converter rules match only the NONE convention,
+    // which plans from RelBuilder have and plans from SQL here do not.
+    final RelNode filterOnScan =
+        relFn(b -> filterWithVariable(b.scan("EMP")).build()).toRel();
+    assertThat(
+        describeMatches(filterOnScan, Bindables.BINDABLE_FILTER_RULE),
+        is("[LogicalFilter[$cor0]] rejected"));
+
+    final RelNode filterOnMultiJoin =
+        relFn(b -> filterWithVariable(empDeptMultiJoin(b)).build()).toRel();
+    assertThat(
+        describeMatches(filterOnMultiJoin, CoreRules.FILTER_MULTI_JOIN_MERGE),
+        is("[LogicalFilter[$cor0], MultiJoin] rejected"));
+
+    // The rule could replace "EXTRACT(YEAR FROM hiredate) = 1981" with a
+    // range on HIREDATE
+    final RelNode filterOnYear =
+        relFn(b -> {
+          b.scan("EMP");
+          final Holder<RexCorrelVariable> v = Holder.empty();
+          b.variable(v::set);
+          final RexNode year =
+              b.call(SqlStdOperatorTable.EXTRACT,
+                  b.literal(TimeUnitRange.YEAR), b.field("HIREDATE"));
+          return b.filter(ImmutableSet.of(v.get().id),
+                  b.equals(year, b.literal(1981)),
+                  existsDept(b, v.get(), "DEPTNO"))
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(filterOnYear, DateRangeRules.FILTER_INSTANCE),
+        is("[LogicalFilter[$cor0]] rejected"));
+
+    // A semi-join of the Filter and DEPT; and a semi-join that declares
+    // $cor0, of another Filter and DEPT
+    final RelNode semiJoinOfFilter =
+        relFn(b ->
+            filterWithVariable(b.scan("EMP"))
+                .scan("DEPT")
+                .semiJoin(
+                    b.equals(b.field(2, 0, "DEPTNO"),
+                        b.field(2, 1, "DEPTNO")))
+                .build()).toRel();
+    assertThat(
+        describeMatches(semiJoinOfFilter,
+            CoreRules.SEMI_JOIN_FILTER_TRANSPOSE),
+        is("[LogicalJoin, LogicalFilter[$cor0]] rejected"));
+    final RelNode semiJoinWithVariableOfFilter =
+        relFn(b ->
+            joinWithVariable(
+                b.scan("EMP")
+                    .filter(b.greaterThan(b.field("SAL"), b.literal(5)))
+                    .scan("DEPT"),
+                JoinRelType.SEMI)
+                .build()).toRel();
+    assertThat(
+        describeMatches(semiJoinWithVariableOfFilter,
+            CoreRules.SEMI_JOIN_FILTER_TRANSPOSE),
+        is("[LogicalJoin[$cor0], LogicalFilter] rejected"));
+  }
+
+  /** Test cases of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7966">[CALCITE-7966]
+   * Many optimizer rules produce invalid plans when a Project, Filter or Join
+   * has a correlated sub-query</a>.
+   *
+   * <p>As {@link #testRulesRejectProjectWithVariable()}, for plans that SQL
+   * does not produce, such as a Project directly above a Window. In each
+   * plan, a Project, a Filter or a Join declares {@code $cor0}. Each rule
+   * matches that node, and rejects it. */
+  @Test void testRulesRejectProjectWithVariableInBuiltPlan() {
+    final RelNode projectOnWindow =
+        relFn(b ->
+            projectWithVariable(empWithWindow(b), "DEPTNO", "SAL").build())
+            .toRel();
+    assertThat(
+        describeMatches(projectOnWindow, CoreRules.PROJECT_WINDOW_TRANSPOSE),
+        is("[LogicalProject[$cor0], LogicalWindow] rejected"));
+
+    // BEATLES accepts projects, so the rule could push the Project into the
+    // scan
+    final RelBuilder builder = builderWithFilterableTable();
+    final RelNode projectOnProjectableScan =
+        projectWithVariable(builder.scan("BEATLES"), "i", "k").build();
+    assertThat(
+        describeMatches(projectOnProjectableScan,
+            CoreRules.PROJECT_TABLE_SCAN),
+        is("[LogicalProject[$cor0], LogicalTableScan] rejected"));
+
+    // A semi-join of the Project and DEPT; and a semi-join that declares
+    // $cor0, of another Project and DEPT
+    final RelNode semiJoinOfProject =
+        relFn(b ->
+            projectWithVariable(b.scan("EMP"), "DEPTNO", "SAL")
+                .scan("DEPT")
+                .semiJoin(
+                    b.equals(b.field(2, 0, "DEPTNO"),
+                        b.field(2, 1, "DEPTNO")))
+                .build()).toRel();
+    assertThat(
+        describeMatches(semiJoinOfProject,
+            CoreRules.SEMI_JOIN_PROJECT_TRANSPOSE),
+        is("[LogicalJoin, LogicalProject[$cor0]] rejected"));
+    final RelNode semiJoinWithVariableOfProject =
+        relFn(b -> {
+          b.scan("EMP");
+          return joinWithVariable(
+              b.project(b.field("EMPNO"), b.field("ENAME"),
+                      b.field("DEPTNO"))
+                  .scan("DEPT"),
+              JoinRelType.SEMI)
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(semiJoinWithVariableOfProject,
+            CoreRules.SEMI_JOIN_PROJECT_TRANSPOSE),
+        is("[LogicalJoin[$cor0], LogicalProject] rejected"));
+
+    final RelNode projectOnMultiJoin =
+        relFn(b ->
+            projectWithVariable(empDeptMultiJoin(b), "DEPTNO", "SAL")
+                .build()).toRel();
+    assertThat(
+        describeMatches(projectOnMultiJoin,
+            CoreRules.PROJECT_MULTI_JOIN_MERGE),
+        is("[LogicalProject[$cor0], MultiJoin] rejected"));
+
+    // A Project and a Filter above a LEFT MARK join, each with a variable in
+    // a different node
+    final RelNode projectOnMarkJoin =
+        relFn(b -> {
+          empDeptMarkJoin(b).filter(marker(b));
+          return projectWithVariable(b, "DEPTNO", "SAL").build();
+        }).toRel();
+    final RelNode filterOnMarkJoin =
+        relFn(b -> {
+          empDeptMarkJoin(b);
+          final RexNode marker = marker(b);
+          final Holder<RexCorrelVariable> v = Holder.empty();
+          b.variable(v::set);
+          return b.filter(ImmutableSet.of(v.get().id), marker,
+                  existsDept(b, v.get(), "DEPTNO"))
+              .project(b.field("DEPTNO"), b.field("SAL"))
+              .build();
+        }).toRel();
+    final RelNode markJoinWithVariable =
+        relFn(b -> {
+          b.scan("EMP").scan("DEPT");
+          joinWithVariable(b, JoinRelType.LEFT_MARK);
+          return b.filter(marker(b))
+              .project(b.field("DEPTNO"), b.field("SAL"))
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(projectOnMarkJoin,
+            CoreRules.MARK_TO_SEMI_OR_ANTI_JOIN_RULE),
+        is("[LogicalProject[$cor0], LogicalFilter, LogicalJoin] rejected"));
+    assertThat(
+        describeMatches(filterOnMarkJoin,
+            CoreRules.MARK_TO_SEMI_OR_ANTI_JOIN_RULE),
+        is("[LogicalProject, LogicalFilter[$cor0], LogicalJoin] rejected"));
+    assertThat(
+        describeMatches(markJoinWithVariable,
+            CoreRules.MARK_TO_SEMI_OR_ANTI_JOIN_RULE),
+        is("[LogicalProject, LogicalFilter, LogicalJoin[$cor0]] rejected"));
+
+    // A Join with a single-row Values input, on each side, without and with
+    // a Project above the Values
+    final RelNode joinWithValuesRight =
+        relFn(b -> {
+          b.scan("EMP").values(new String[] {"DEPTNO", "DNAME"}, 10, "x");
+          return joinWithVariable(b, JoinRelType.INNER).build();
+        }).toRel();
+    assertThat(
+        describeMatches(joinWithValuesRight,
+            SingleValuesOptimizationRules.JOIN_RIGHT_INSTANCE),
+        is("[LogicalJoin[$cor0], LogicalTableScan, LogicalValues] rejected"));
+    final RelNode joinWithValuesLeft =
+        relFn(b -> {
+          b.values(new String[] {"ENAME", "DEPTNO"}, "x", 10).scan("DEPT");
+          return joinWithVariable(b, JoinRelType.INNER).build();
+        }).toRel();
+    assertThat(
+        describeMatches(joinWithValuesLeft,
+            SingleValuesOptimizationRules.JOIN_LEFT_INSTANCE),
+        is("[LogicalJoin[$cor0], LogicalValues, LogicalTableScan] rejected"));
+    final RelNode joinWithProjectOfValuesLeft =
+        relFn(b -> {
+          b.values(new String[] {"DEPTNO", "SAL"}, 10, 100);
+          projectWithVariable(b, "DEPTNO", "SAL").scan("EMP");
+          return b.join(JoinRelType.INNER,
+                  b.equals(b.field(2, 0, "DEPTNO"), b.field(2, 1, "DEPTNO")))
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(joinWithProjectOfValuesLeft,
+            SingleValuesOptimizationRules.JOIN_LEFT_PROJECT_INSTANCE),
+        is("[LogicalJoin, LogicalProject[$cor0], LogicalValues, "
+            + "LogicalTableScan] rejected"));
+    final RelNode joinWithProjectOfValuesRight =
+        relFn(b -> {
+          b.scan("EMP").values(new String[] {"DEPTNO", "SAL"}, 10, 100);
+          projectWithVariable(b, "DEPTNO", "SAL");
+          return b.join(JoinRelType.INNER,
+                  b.equals(b.field(2, 0, "DEPTNO"), b.field(2, 1, "DEPTNO")))
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(joinWithProjectOfValuesRight,
+            SingleValuesOptimizationRules.JOIN_RIGHT_PROJECT_INSTANCE),
+        is("[LogicalJoin, LogicalTableScan, LogicalProject[$cor0], "
+            + "LogicalValues] rejected"));
+  }
+
+  /** Test cases of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7966">[CALCITE-7966]
+   * Many optimizer rules produce invalid plans when a Project, Filter or Join
+   * has a correlated sub-query</a>.
+   *
+   * <p>In each query, a Project declares {@code $cor0}, the variable of the
+   * EXISTS sub-query in the SELECT clause. Each rule matches the Project, and
+   * rejects it, except in one case that the rule can rewrite correctly:
+   * FILTER_PROJECT_TRANSPOSE accepts a condition on a field that the Project
+   * passes through. */
+  @Test void testRulesRejectProjectWithVariable() {
+    final String projectOnFilter = "select e.ename,\n"
+        + "  exists (select 1 from dept d where d.deptno = e.deptno)\n"
+        + "from emp e\n"
+        + "where e.sal > 1000";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.PROJECT_FILTER_TRANSPOSE,
+            CoreRules.PROJECT_FILTER_TRANSPOSE_WHOLE_EXPRESSIONS,
+            CoreRules.PROJECT_FILTER_TRANSPOSE_WHOLE_PROJECT_EXPRESSIONS)) {
+      assertThat(describeMatches(projectOnFilter, rule),
+          is("[LogicalProject[$cor0], LogicalFilter] rejected"));
+    }
+
+    final String filterOnProject = "select * from (\n"
+        + "  select e.ename,\n"
+        + "    exists (select 1 from dept d where d.deptno = e.deptno) as b\n"
+        + "  from emp e) t\n"
+        + "where t.b";
+    assertThat(
+        describeMatches(filterOnProject, CoreRules.FILTER_PROJECT_TRANSPOSE),
+        is("[LogicalFilter, LogicalProject[$cor0]] rejected"));
+
+    // The condition reads only "t.deptno", which the Project passes through,
+    // and not the sub-query. The rule moves the Filter below the Project,
+    // and the Project still declares $cor0.
+    final String filterOnPassThrough = "select * from (\n"
+        + "  select e.deptno,\n"
+        + "    exists (select 1 from dept d where d.deptno = e.deptno) as b\n"
+        + "  from emp e) t\n"
+        + "where t.deptno = 10";
+    assertThat(
+        describeMatches(filterOnPassThrough,
+            CoreRules.FILTER_PROJECT_TRANSPOSE),
+        is("[LogicalFilter, LogicalProject[$cor0]] accepted"));
+    final HepPlanner planner =
+        new HepPlanner(HepProgram.builder()
+            .addRuleInstance(CoreRules.FILTER_PROJECT_TRANSPOSE).build());
+    planner.setRoot(toRelWithSubQueries(filterOnPassThrough));
+    final String expected = ""
+        + "LogicalProject(DEPTNO=[$0], B=[$1])\n"
+        + "  LogicalProject(variablesSet=[[$cor0]], DEPTNO=[$7], B=[EXISTS({\n"
+        + "LogicalFilter(condition=[=($0, $cor0.DEPTNO)])\n"
+        + "  LogicalTableScan(table=[[CATALOG, SALES, DEPT]])\n"
+        + "})])\n"
+        + "    LogicalFilter(condition=[=($7, 10)])\n"
+        + "      LogicalTableScan(table=[[CATALOG, SALES, EMP]])\n";
+    assertThat(planner.findBestExp(), hasTree(expected));
+
+    // The sub-query reads "d.name", a field of the right input of the Join
+    final String projectOnJoin = "select e.ename,\n"
+        + "  exists (select 1 from bonus b where b.job = d.name)\n"
+        + "from emp e join dept d on e.deptno = d.deptno";
+    assertThat(
+        describeMatches(projectOnJoin, CoreRules.PROJECT_JOIN_TRANSPOSE),
+        is("[LogicalProject[$cor0], LogicalJoin] rejected"));
+    assertThat(
+        describeMatches(projectOnJoin, CoreRules.JOIN_ON_UNIQUE_TO_SEMI_JOIN),
+        is("[LogicalProject[$cor0], LogicalJoin, LogicalTableScan, "
+            + "LogicalTableScan] rejected"));
+
+    final String projectOnLeftJoin = "select e.ename,\n"
+        + "  exists (select 1 from bonus b where b.job = d.name)\n"
+        + "from emp e left join dept d on e.deptno = d.deptno";
+    assertThat(
+        describeMatches(projectOnLeftJoin, CoreRules.PROJECT_JOIN_REMOVE),
+        is("[LogicalProject[$cor0], LogicalJoin] rejected"));
+
+    final String projectOnAggregateJoin = "select e.ename,\n"
+        + "  exists (select 1 from bonus b where b.job = d.name)\n"
+        + "from emp e join (\n"
+        + "  select deptno, max(name) as name from dept group by deptno) d\n"
+        + "on e.deptno = d.deptno";
+    assertThat(
+        describeMatches(projectOnAggregateJoin, CoreRules.PROJECT_TO_SEMI_JOIN),
+        is("[LogicalProject[$cor0], LogicalJoin, LogicalTableScan, "
+            + "LogicalAggregate] rejected"));
+
+    final String projectOnAggregate = "select t.deptno,\n"
+        + "  exists (select 1 from dept d where d.deptno = t.deptno)\n"
+        + "from (select deptno, count(*) as c from emp group by deptno) t";
+    assertThat(
+        describeMatches(projectOnAggregate, CoreRules.PROJECT_AGGREGATE_MERGE),
+        is("[LogicalProject[$cor0], LogicalAggregate] rejected"));
+
+    // The Aggregate groups by the literal "k" of the Project
+    final String aggregateOnLiteralKey = "select k, b, count(*)\n"
+        + "from (\n"
+        + "  select 1 as k,\n"
+        + "    exists (select 1 from dept d where d.deptno = t.deptno) as b\n"
+        + "  from emp t)\n"
+        + "group by k, b";
+    assertThat(
+        describeMatches(aggregateOnLiteralKey,
+            AggregateProjectConstantToDummyJoinRule.Config.DEFAULT.toRule()),
+        is("[LogicalAggregate, LogicalProject[$cor0]] rejected"));
+
+    final String projectOnUnion = "select t.deptno,\n"
+        + "  exists (select 1 from dept d where d.deptno = t.deptno)\n"
+        + "from (select deptno from emp union all select deptno from dept) t";
+    assertThat(
+        describeMatches(projectOnUnion, CoreRules.PROJECT_SET_OP_TRANSPOSE),
+        is("[LogicalProject[$cor0], LogicalUnion] rejected"));
+
+    final String projectOnCorrelate = "select t.ename,\n"
+        + "  exists (select 1 from dept d where d.deptno = t.deptno)\n"
+        + "from emp t,\n"
+        + "  lateral (select * from bonus b where b.ename = t.ename)";
+    assertThat(
+        describeMatches(projectOnCorrelate,
+            CoreRules.PROJECT_CORRELATE_TRANSPOSE),
+        is("[LogicalProject[$cor1], LogicalCorrelate[$cor0]] rejected"));
+
+    final String projectWithWindow = "select t.ename,\n"
+        + "  sum(t.sal) over (partition by t.deptno),\n"
+        + "  exists (select 1 from dept d where d.deptno = t.deptno)\n"
+        + "from emp t";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.PROJECT_OVER_SUM_TO_SUM0_RULE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW)) {
+      assertThat(describeMatches(projectWithWindow, rule),
+          is("[LogicalProject[$cor0]] rejected"));
+    }
+
+    // The input has only rows with "sal > 1000", so the rule can simplify
+    // "t.sal > 1000" to TRUE. It rejects the Project with the variable, and
+    // accepts the Project below it.
+    final String reducible = "select t.sal > 1000,\n"
+        + "  exists (select 1 from dept d where d.deptno = t.deptno)\n"
+        + "from (select * from emp where sal > 1000) t";
+    assertThat(
+        describeMatches(reducible, CoreRules.PROJECT_REDUCE_EXPRESSIONS),
+        is("[LogicalProject[$cor0]] rejected; [LogicalProject] accepted"));
+
+    // The Project is the left input of the Join
+    final String joinOnProject = "select * from (\n"
+        + "  select t.deptno,\n"
+        + "    exists (select 1 from dept d where d.deptno = t.deptno) as b\n"
+        + "  from emp t) x\n"
+        + "join dept y on x.deptno = y.deptno";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE_INCLUDE_OUTER)) {
+      assertThat(describeMatches(joinOnProject, rule),
+          is("[LogicalJoin, LogicalProject[$cor0]] rejected"));
+    }
+
+    // The Project is the right input of the Join
+    final String joinOnRightProject = "select * from dept y join (\n"
+        + "  select t.deptno,\n"
+        + "    exists (select 1 from dept d where d.deptno = t.deptno) as b\n"
+        + "  from emp t) x\n"
+        + "on x.deptno = y.deptno";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_PROJECT_RIGHT_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_RIGHT_TRANSPOSE_INCLUDE_OUTER)) {
+      assertThat(describeMatches(joinOnRightProject, rule),
+          is("[LogicalJoin, LogicalTableScan, LogicalProject[$cor0]] "
+              + "rejected"));
+    }
+  }
+
+  /** Test cases of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7966">[CALCITE-7966]
+   * Many optimizer rules produce invalid plans when a Project, Filter or Join
+   * has a correlated sub-query</a>.
+   *
+   * <p>The Join declares {@code $cor0}, the variable of the EXISTS sub-query
+   * in the ON clause. Each rule matches the Join, and rejects it. */
+  @Test void testRulesRejectJoinWithVariable() {
+    final String sql = "select e.ename from emp e join dept d\n"
+        + "on e.deptno = d.deptno\n"
+        + "and exists (select 1 from bonus b where b.job = d.name)";
+    assertThat(describeMatches(sql, CoreRules.PROJECT_JOIN_TRANSPOSE),
+        is("[LogicalProject, LogicalJoin[$cor0]] rejected"));
+    assertThat(describeMatches(sql, CoreRules.JOIN_ON_UNIQUE_TO_SEMI_JOIN),
+        is("[LogicalProject, LogicalJoin[$cor0], LogicalTableScan, "
+            + "LogicalTableScan] rejected"));
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_EXTRACT_FILTER,
+            CoreRules.JOIN_ADD_REDUNDANT_SEMI_JOIN,
+            CoreRules.JOIN_TO_CORRELATE)) {
+      assertThat(describeMatches(sql, rule),
+          is("[LogicalJoin[$cor0]] rejected"));
+    }
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_TO_MULTI_JOIN,
+            CoreRules.JOIN_TO_HYPER_GRAPH)) {
+      assertThat(describeMatches(sql, rule),
+          is("[LogicalJoin[$cor0], LogicalTableScan, LogicalTableScan] "
+              + "rejected"));
+    }
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_COMMUTE,
+            CoreRules.JOIN_COMMUTE_OUTER)) {
+      assertThat(describeMatches(sql, rule),
+          is("[LogicalJoin[$cor0]] rejected"));
+    }
+    // JoinCommuteRule.swap, which other code can call, does not swap the
+    // Join either
+    final Join join = (Join) toRelWithSubQueries(sql).getInput(0);
+    assertThat(
+        JoinCommuteRule.swap(join, true,
+            RelFactories.LOGICAL_BUILDER.create(join.getCluster(), null)),
+        nullValue());
+
+    final String rightJoin = "select e.ename from emp e right join dept d\n"
+        + "on e.deptno = d.deptno\n"
+        + "and exists (select 1 from bonus b where b.job = d.name)";
+    assertThat(
+        describeMatches(rightJoin, CoreRules.JOIN_COMMUTE_RIGHT_TO_LEFT),
+        is("[LogicalJoin[$cor0]] rejected"));
+
+    final String fullJoin = "select e.ename from emp e full join dept d\n"
+        + "on e.deptno = d.deptno\n"
+        + "and exists (select 1 from bonus b where b.job = d.name)";
+    assertThat(
+        describeMatches(fullJoin, CoreRules.FULL_TO_LEFT_AND_RIGHT_JOIN),
+        is("[LogicalJoin[$cor0]] rejected"));
+
+    // The top Join declares the variable
+    final String topJoin = "select e.ename\n"
+        + "from emp e\n"
+        + "join dept d on e.deptno = d.deptno\n"
+        + "join bonus b on b.ename = e.ename\n"
+        + "and exists (select 1 from dept d2 where d2.name = b.job)";
+    // The bottom Join declares the variable
+    final String bottomJoin = "select e.ename\n"
+        + "from emp e\n"
+        + "join dept d on e.deptno = d.deptno\n"
+        + "and exists (select 1 from bonus b where b.job = d.name)\n"
+        + "join bonus b2 on b2.ename = e.ename";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_ASSOCIATE,
+            JoinPushThroughJoinRule.LEFT,
+            JoinPushThroughJoinRule.RIGHT)) {
+      assertThat(describeMatches(topJoin, rule),
+          is("[LogicalJoin[$cor0], LogicalJoin, LogicalTableScan] rejected"));
+      assertThat(describeMatches(bottomJoin, rule),
+          is("[LogicalJoin, LogicalJoin[$cor0], LogicalTableScan] rejected"));
+    }
+
+    final String orJoin = "select e.ename from emp e join dept d\n"
+        + "on e.deptno = d.deptno\n"
+        + "or exists (select 1 from bonus b where b.job = d.name)";
+    assertThat(
+        describeMatches(orJoin, CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE),
+        is("[LogicalJoin[$cor0]] rejected"));
+
+    final String joinOfProjects = "select e.ename\n"
+        + "from (select ename, deptno from emp) e\n"
+        + "join (select deptno, name from dept) d\n"
+        + "on e.deptno = d.deptno\n"
+        + "and exists (select 1 from bonus b where b.job = d.name)";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_PROJECT_BOTH_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_BOTH_TRANSPOSE_INCLUDE_OUTER,
+            CoreRules.JOIN_PROJECT_RIGHT_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_RIGHT_TRANSPOSE_INCLUDE_OUTER)) {
+      assertThat(describeMatches(joinOfProjects, rule),
+          is("[LogicalJoin[$cor0], LogicalProject, LogicalProject] rejected"));
+    }
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE_INCLUDE_OUTER)) {
+      assertThat(describeMatches(joinOfProjects, rule),
+          is("[LogicalJoin[$cor0], LogicalProject] rejected"));
+    }
+
+    // A semi-join that declares $cor0, of a Join and DEPT
+    final RelNode semiJoinOfJoin =
+        relFn(b -> {
+          b.scan("EMP").scan("BONUS")
+              .join(JoinRelType.INNER,
+                  b.equals(b.field(2, 0, "ENAME"), b.field(2, 1, "ENAME")))
+              .scan("DEPT");
+          return joinWithVariable(b, JoinRelType.SEMI).build();
+        }).toRel();
+    assertThat(
+        describeMatches(semiJoinOfJoin, CoreRules.SEMI_JOIN_JOIN_TRANSPOSE),
+        is("[LogicalJoin[$cor0], LogicalJoin] rejected"));
+  }
+
+  /** Test cases of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7966">[CALCITE-7966]
+   * Many optimizer rules produce invalid plans when a Project, Filter or Join
+   * has a correlated sub-query</a>.
+   *
+   * <p>In each query, a Project contains an uncorrelated EXISTS sub-query.
+   * Each rule puts the expressions of the Project into a
+   * {@link org.apache.calcite.rex.RexProgram}, which cannot contain a
+   * sub-query. Each rule matches the Project, and rejects it, except in one
+   * case: JOIN_PROJECT_BOTH_TRANSPOSE accepts a LEFT join because it does not
+   * pull up the Project of the right input, which contains the sub-query. */
+  @Test void testRulesRejectProjectWithSubQuery() {
+    final String exists = "exists (select 1 from dept)";
+
+    final String projectWithWindow = "select t.ename,\n"
+        + "  sum(t.sal) over (partition by t.deptno),\n"
+        + "  " + exists + "\n"
+        + "from emp t";
+    assertThat(
+        describeMatches(projectWithWindow,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW),
+        is("[LogicalProject] rejected"));
+
+    final String joinOnLeftProject = "select * from (\n"
+        + "  select t.deptno, " + exists + " as b from emp t) x\n"
+        + "join dept y on x.deptno = y.deptno";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE_INCLUDE_OUTER)) {
+      assertThat(describeMatches(joinOnLeftProject, rule),
+          is("[LogicalJoin, LogicalProject] rejected"));
+    }
+
+    final String joinOnRightProject = "select * from dept y join (\n"
+        + "  select t.deptno, " + exists + " as b from emp t) x\n"
+        + "on x.deptno = y.deptno";
+    for (RelOptRule rule
+        : Arrays.asList(CoreRules.JOIN_PROJECT_RIGHT_TRANSPOSE,
+            CoreRules.JOIN_PROJECT_RIGHT_TRANSPOSE_INCLUDE_OUTER)) {
+      assertThat(describeMatches(joinOnRightProject, rule),
+          is("[LogicalJoin, LogicalTableScan, LogicalProject] rejected"));
+    }
+
+    // The right input of a LEFT join can generate NULLs, so
+    // JOIN_PROJECT_BOTH_TRANSPOSE pulls up only the left Project. The
+    // sub-query in the right Project stays below the Join, and the rule
+    // accepts the match.
+    final String leftJoinOnProjects = "select * from (\n"
+        + "  select ename, deptno from emp) x\n"
+        + "left join (\n"
+        + "  select t.deptno, " + exists + " as b from dept t) y\n"
+        + "on x.deptno = y.deptno";
+    assertThat(
+        describeMatches(leftJoinOnProjects,
+            CoreRules.JOIN_PROJECT_BOTH_TRANSPOSE),
+        is("[LogicalJoin, LogicalProject, LogicalProject] accepted"));
+
+    // A semi-join of DEPT and a Project with an uncorrelated EXISTS
+    final RelNode semiJoinOfProject =
+        relFn(b -> {
+          b.scan("EMP");
+          return b.project(b.field("DEPTNO"),
+                  b.exists(b2 -> b2.scan("DEPT").build()))
+              .scan("DEPT")
+              .semiJoin(
+                  b.equals(b.field(2, 0, "DEPTNO"), b.field(2, 1, "DEPTNO")))
+              .build();
+        }).toRel();
+    assertThat(
+        describeMatches(semiJoinOfProject,
+            CoreRules.SEMI_JOIN_PROJECT_TRANSPOSE),
+        is("[LogicalJoin, LogicalProject] rejected"));
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7397">[CALCITE-7397]
+   * Error in simplifying join condition when creating LEFT MARK JOIN</a>. */
+  @Test void testMarkJoinMarkerColumnTypeNullableMismatch() {
+    final String sql = "select sal,\n"
+        + "  cast(null as int) IN (\n"
+        + "    select cast(null as int)\n"
+        + "    from dept)\n"
+        + "from emp";
+
+    sql(sql)
+        .withRule(CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7369">[CALCITE-7369]
+   * ProjectToWindowRule loses column alias when optimizing OVER window queries</a>. */
+  @Test void testProjectToWindowRuleForNestedOver() {
+    HepProgramBuilder builder = new HepProgramBuilder();
+    builder.addRuleClass(ProjectToWindowRule.class);
+    HepPlanner hepPlanner = new HepPlanner(builder.build());
+    hepPlanner.addRule(CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW);
+
+    final String sql =
+            "select deptno, f1, f2 from (select *, last_value(deptno) over (order by empno) f2\n"
+            + "from (select *, first_value(deptno) over (order by empno) f1 from emp))\n";
+    sql(sql).withPlanner(hepPlanner)
+            .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7369">[CALCITE-7369]
+   * ProjectToWindowRule loses column alias when optimizing OVER window queries</a>. */
+  @Test void testProjectToWindowRuleForMultiOver() {
+    HepProgramBuilder builder = new HepProgramBuilder();
+    builder.addRuleClass(ProjectToWindowRule.class);
+    HepPlanner hepPlanner = new HepPlanner(builder.build());
+    hepPlanner.addRule(CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW);
+
+    final String sql = "select * from ("
+            + "select empno, deptno, last_value(deptno) over (order by empno) f1,\n"
+            + "first_value(deptno) over (order by empno desc) f3,\n"
+            + "count(deptno) over (order by empno) f2\n"
+            + "from emp) where f2 > 10";
+    sql(sql).withPlanner(hepPlanner)
+            .check();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7411">[CALCITE-7411]
+   * When a SCALAR_QUERY in PROJECT contains correlated variables execution fails
+   * using TopDownGeneralDecorrelator</a>. */
+  @Test void testTopDownGeneralDecorrelateForMeasure() {
+    final String sql = "SELECT job,\n"
+        + "  (SELECT\n"
+        + "      CAST(SUM(i.sal) - SUM(COALESCE(i.comm, 0)) AS DECIMAL(10, 2)) / SUM(i.sal)\n"
+        + "    FROM emp AS i\n"
+        + "    WHERE i.job = e.job) AS profitMargin,\n"
+        + "  COUNT(*) AS \"count\"\n"
+        + "FROM emp AS e\n"
+        + "GROUP BY job";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7450">[CALCITE-7450]
+   * ValuesReduceRule incorrectly drops tuples when filter condition is
+   * irreducible</a>.
+   *
+   * <p>{@code RAND()} is non-deterministic and therefore not reduced by
+   * {@code ReduceExpressionsRule}. The rule must leave the plan unchanged. */
+  @Test void testFilterWithNonDeterministicConditionDoesNotDropTuples() {
+    final String sql = "SELECT * FROM (VALUES (0, 1, 2), (3, 4, 5)) "
+        + "AS t(a, b, c) WHERE RAND(t.a) > 0.5";
+    sql(sql)
+        .withRule(CoreRules.PROJECT_FILTER_VALUES_MERGE)
+        .checkUnchanged();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7497">[CALCITE-7497]
+   * Enable Lambda supports constant folding</a>.
+   */
+  @Test void testReduceLambdaBodyConstantFolding() {
+    final String sql = "select \"EXISTS\"(ARRAY[1, 2, 3], x -> x > 1 + 2)";
+    sql(sql)
+        .withFactory(f ->
+            f.withOperatorTable(opTab ->
+                SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withRule(CoreRules.PROJECT_REDUCE_EXPRESSIONS).check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7497">[CALCITE-7497]
+   * Enable Lambda supports constant folding</a>.
+   *
+   * <p>Boolean constant expression {@code 1 < 2} in lambda body should be
+   * folded to {@code true}. */
+  @Test void testReduceLambdaBodyBooleanConstantFolding() {
+    final String sql = "select \"EXISTS\"(ARRAY[1, 2, 3], x -> x > 1 AND 1 < 2)";
+    sql(sql)
+        .withFactory(f ->
+            f.withOperatorTable(opTab ->
+                SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withRule(CoreRules.PROJECT_REDUCE_EXPRESSIONS).check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7497">[CALCITE-7497]
+   * Enable Lambda supports constant folding</a>.
+   *
+   * <p>Negative constant arithmetic {@code -1 * -2} in lambda body should be
+   * folded to {@code 2}. */
+  @Test void testReduceLambdaBodyNegativeConstantFolding() {
+    final String sql = "select \"EXISTS\"(ARRAY[1, 2, 3], x -> x > -1 * -2)";
+    sql(sql)
+        .withFactory(f ->
+            f.withOperatorTable(opTab ->
+                SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withRule(CoreRules.PROJECT_REDUCE_EXPRESSIONS).check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7497">[CALCITE-7497]
+   * Enable Lambda supports constant folding</a>.
+   *
+   * <p>MOD function with constant arguments {@code MOD(10, 3)} in lambda body
+   * should be folded to {@code 1}. */
+  @Test void testReduceLambdaBodyModConstantFolding() {
+    final String sql = "select \"EXISTS\"(ARRAY[1, 2, 3], x -> x > MOD(10, 3))";
+    sql(sql)
+        .withFactory(f ->
+            f.withOperatorTable(opTab ->
+                SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withRule(CoreRules.PROJECT_REDUCE_EXPRESSIONS).check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7497">[CALCITE-7497]
+   * Enable Lambda supports constant folding</a>.
+   *
+   * <p>OR-connected constant expressions {@code 1 + 2} and {@code 10 - 3}
+   * in lambda body should each be folded independently. */
+  @Test void testReduceLambdaBodyOrConstantFolding() {
+    final String sql = "select \"EXISTS\"(ARRAY[1, 2, 3], x -> x > 1 + 2 OR x < 10 - 3)";
+    sql(sql)
+        .withFactory(f ->
+            f.withOperatorTable(opTab ->
+                SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withRule(CoreRules.PROJECT_REDUCE_EXPRESSIONS).check();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7497">[CALCITE-7497]
+   * Enable Lambda supports constant folding</a>.
+   *
+   * <p>Deeply nested constant expression {@code (1 + 2) * (3 + 4)} in lambda
+   * body should be fully folded to {@code 21}. */
+  @Test void testReduceLambdaBodyDeepNestedConstantFolding() {
+    final String sql = "select \"EXISTS\"(ARRAY[1, 2, 3], x -> x > (1 + 2) * (3 + 4))";
+    sql(sql)
+        .withFactory(f ->
+            f.withOperatorTable(opTab ->
+                SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withRule(CoreRules.PROJECT_REDUCE_EXPRESSIONS).check();
+  }
+
 }
