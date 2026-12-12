@@ -798,6 +798,41 @@ public class RelMetadataTest {
     sql(sql).assertThatRowCount(is(1D), is(1D), is(1D));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7973">[CALCITE-7973]
+   * RelBuilder can incorrectly skip DISTINCT when getMaxRowCount underestimates
+   * FULL JOIN cardinality</a>. */
+  @ParameterizedTest
+  @CsvSource(useHeadersInDisplayName = true, value = {
+      "leftLimit, rightLimit, maxRowCount",
+      "1, 1, 2",
+      "1, 3, 4",
+      "2, 3, 6",
+      "0, 3, 3",
+      "0, 0, 0",
+      "0, ALL, Infinity",
+      "ALL, 0, Infinity"
+  })
+  void testMaxRowCountFullJoin(String leftLimit, String rightLimit, double maxRowCount) {
+    final String sql = "select * from (select deptno from emp limit " + leftLimit + ") e\n"
+        + "full join (select deptno from dept limit " + rightLimit + ") d on e.deptno = d.deptno";
+    sql(sql).assertThatRowCount(notNullValue(Number.class), is(0D), is(maxRowCount));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8020">[CALCITE-8020]
+   * RelMdMaxRowCount can return an incorrect upper bound for GROUPING SETS
+   * on empty input</a>. */
+  @ParameterizedTest
+  @CsvSource({"false, 1", "true, 4"})
+  void testMaxRowCountGroupingSetsWithEmptyGroup(boolean keepRows, double maxRowCount) {
+    final String sql = "select k, count(*) from (values (1), (2), (3)) as t(k)\n"
+        + "where " + keepRows + "\n"
+        + "group by grouping sets ((k), ())";
+    sql(sql).assertThatRowCount(notNullValue(Number.class), notNullValue(Number.class),
+        is(maxRowCount));
+  }
+
   // ----------------------------------------------------------------------
   // Tests for computeSelfCost.cpu
   // ----------------------------------------------------------------------
