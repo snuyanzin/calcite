@@ -184,7 +184,8 @@ public final class AggregateExpandDistinctAggregatesRule
     // call arguments.
     final List<AggregateCall> nonDistinctAggCallsOfIgnoredOptionality =
         nonDistinctAggCalls.stream().filter(aggCall ->
-            aggCall.getAggregation().getDistinctOptionality() == Optionality.IGNORED)
+            aggCall.getAggregation().getDistinctOptionality() == Optionality.IGNORED
+                && aggCall.distinctKeys == null)
             .collect(Collectors.toList());
     // Different with distinctCallArgLists, this list also contains args that come from
     // agg call which can ignore the distinct constraint.
@@ -291,6 +292,9 @@ public final class AggregateExpandDistinctAggregatesRule
     // In this case, we are assuming that there is a single distinct function.
     // So make sure that argLists is of size one.
     checkArgument(argLists.size() == 1);
+    if (aggregate.getAggCallList().stream().anyMatch(c -> c.distinctKeys != null)) {
+      return null;
+    }
 
     // For example,
     //    SELECT deptno, COUNT(*), SUM(bonus), MIN(DISTINCT sal)
@@ -521,20 +525,51 @@ public final class AggregateExpandDistinctAggregatesRule
       final List<Integer> newArgList;
       final SqlAggFunction aggregation;
       if (!aggCall.isDistinct()) {
-        aggregation = SqlStdOperatorTable.MIN;
-        newArgList = ImmutableIntList.of(x++);
-        newFilterArg =
-            requireNonNull(filters.get(Pair.of(groupSet, -1)),
-                "filters.get(Pair.of(groupSet, -1))");
+        final int inputIndex = valueIndex++;
+        final List<Integer> args = ImmutableIntList.of(inputIndex);
+        for (int g = 0; g < aggregateGroupingSets.size(); g++) {
+          final ImmutableBitSet groupingSet = aggregateGroupingSets.get(g);
+          final int newFilterArg =
+              requireNonNull(filters.get(Pair.of(groupingSet, -1)),
+                  () -> "filters.get(" + groupingSet + ", -1)");
+          final String upperAggName = upperAggCallName(aggCall, g);
+          // Each filtered grouping set emits exactly one row per group,
+          // so MIN just passes that value through without re-aggregation
+          // Remap collation indices through fullGroupSet
+          final RelCollation remappedCollation =
+              remapCollationForGroupingSets(aggCall.collation, fullGroupSet);
+          final AggregateCall newCall =
+              AggregateCall.create(aggCall.getParserPosition(),
+                  SqlStdOperatorTable.MIN, false, aggCall.isApproximate(),
+                  aggCall.ignoreNulls(), aggCall.rexList, args, newFilterArg,
+                  null, remappedCollation, aggregate.hasEmptyGroup(),
+                  relBuilder.peek(), null, upperAggName);
+          upperAggCalls.add(newCall);
+          ordinals.add(topGroupCount + upperAggCalls.size() - 1);
+        }
       } else {
-        aggregation = aggCall.getAggregation();
-        newArgList = remap(fullGroupSet, aggCall.getArgList());
-        final ImmutableBitSet newGroupSet = ImmutableBitSet.of(aggCall.getArgList())
-            .setIf(aggCall.filterArg, aggCall.filterArg >= 0)
-            .union(groupSet);
-        newFilterArg =
-            requireNonNull(filters.get(Pair.of(newGroupSet, aggCall.filterArg)),
-                "filters.get(of(newGroupSet, aggCall.filterArg))");
+        final List<Integer> newArgList = remap(fullGroupSet, aggCall.getArgList());
+        for (int g = 0; g < aggregateGroupingSets.size(); g++) {
+          final ImmutableBitSet groupingSet = aggregateGroupingSets.get(g);
+          final ImmutableBitSet newGroupSet = ImmutableBitSet.of(aggCall.getArgList())
+              .setIf(aggCall.filterArg, aggCall.filterArg >= 0)
+              .union(groupingSet);
+          final int newFilterArg =
+              requireNonNull(filters.get(Pair.of(newGroupSet, aggCall.filterArg)),
+                  () -> "filters.get(" + newGroupSet + ", " + aggCall.filterArg + ")");
+          final String upperAggName = upperAggCallName(aggCall, g);
+          // Remap collation indices through fullGroupSet
+          final RelCollation remappedCollation =
+              remapCollationForGroupingSets(aggCall.collation, fullGroupSet);
+          final AggregateCall newCall =
+              AggregateCall.create(aggCall.getParserPosition(), aggCall.getAggregation(), false,
+                  aggCall.isApproximate(), aggCall.ignoreNulls(),
+                  aggCall.rexList, newArgList, newFilterArg,
+                  null, remappedCollation,
+                  aggregate.hasEmptyGroup(), relBuilder.peek(), null, upperAggName);
+          upperAggCalls.add(newCall);
+          ordinals.add(topGroupCount + upperAggCalls.size() - 1);
+        }
       }
       final AggregateCall newCall =
           AggregateCall.create(aggregation, false,
@@ -754,7 +789,7 @@ public final class AggregateExpandDistinctAggregatesRule
       final AggregateCall newAggCall =
           AggregateCall.create(aggCall.getAggregation(), false,
               aggCall.isApproximate(), aggCall.ignoreNulls(), aggCall.rexList,
-              newArgs, -1, aggCall.distinctKeys, aggCall.collation,
+              newArgs, -1, null, remapCollation(aggCall.collation, sourceOf),
               aggCall.getType(), aggCall.getName());
       assert refs.get(i) == null;
       if (leftFields == null) {
@@ -823,7 +858,8 @@ public final class AggregateExpandDistinctAggregatesRule
       // rewrite COUNT(DISTINCT sal) and SUM(DISTINCT sal) but ignore
       // COUNT(DISTINCT gender) or SUM(sal).
       if (!aggCall.isDistinct()
-          && aggCall.getAggregation().getDistinctOptionality() != Optionality.IGNORED) {
+          && (aggCall.getAggregation().getDistinctOptionality() != Optionality.IGNORED
+              || aggCall.distinctKeys != null)) {
         continue;
       }
       if (!aggCall.getArgList().equals(argList)) {
@@ -843,7 +879,7 @@ public final class AggregateExpandDistinctAggregatesRule
           AggregateCall.create(aggCall.getAggregation(), false,
               aggCall.isApproximate(), aggCall.ignoreNulls(),
               aggCall.rexList, newArgs, -1,
-              aggCall.distinctKeys, aggCall.collation,
+              null, remapCollation(aggCall.collation, sourceOf),
               aggCall.getType(), aggCall.getName());
       newAggCalls.set(i, newAggCall);
     }

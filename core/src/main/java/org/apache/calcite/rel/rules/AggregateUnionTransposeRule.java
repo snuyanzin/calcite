@@ -117,17 +117,13 @@ public class AggregateUnionTransposeRule
       return;
     }
 
-    int groupCount = aggRel.getGroupSet().cardinality();
-
-    List<AggregateCall> transformedAggCalls =
-        transformAggCalls(
-            aggRel.copy(aggRel.getTraitSet(), aggRel.getInput(),
-                aggRel.getGroupSet(), null, aggRel.getAggCallList()),
-            groupCount, aggRel.getAggCallList());
-    if (transformedAggCalls == null) {
-      // we've detected the presence of something like AVG,
-      // which we can't handle
-      return;
+    for (AggregateCall aggCall : aggRel.getAggCallList()) {
+      if (aggCall.isDistinct()
+          || aggCall.distinctKeys != null
+          || !SUPPORTED_AGGREGATES.containsKey(aggCall.getAggregation()
+              .getClass())) {
+        return;
+      }
     }
 
     boolean hasUniqueKeyInAllInputs = true;

@@ -3859,3 +3859,237 @@ select distinct sum(deptno + '1') as deptsum from dept order by 1;
 
 !ok
 # End agg.iq
+
+# [CALCITE-6537] Add syntax to allow non-aggregated rows to be used in GROUPING SETS
+# non-aggregated (detail) rows. Requires LENIENT conformance.
+
+!use scott-lenient
+
+# GROUPING SETS ((deptno), (*)): department totals (ename NULL) plus one
+# detail row per employee.
+select deptno, ename, sum(sal) as sumsal
+from emp
+group by grouping sets ((deptno), (*))
+order by deptno, ename nulls first;
++--------+--------+----------+
+| DEPTNO | ENAME  | SUMSAL   |
++--------+--------+----------+
+|     10 |        |  8750.00 |
+|     10 | CLARK  |  2450.00 |
+|     10 | KING   |  5000.00 |
+|     10 | MILLER |  1300.00 |
+|     20 |        | 10875.00 |
+|     20 | ADAMS  |  1100.00 |
+|     20 | FORD   |  3000.00 |
+|     20 | JONES  |  2975.00 |
+|     20 | SCOTT  |  3000.00 |
+|     20 | SMITH  |   800.00 |
+|     30 |        |  9400.00 |
+|     30 | ALLEN  |  1600.00 |
+|     30 | BLAKE  |  2850.00 |
+|     30 | JAMES  |   950.00 |
+|     30 | MARTIN |  1250.00 |
+|     30 | TURNER |  1500.00 |
+|     30 | WARD   |  1250.00 |
++--------+--------+----------+
+(17 rows)
+
+!ok
+
+# ROLLUP (deptno, *): detail rows, department totals and a grand total.
+select deptno, ename, sum(sal) as sumsal
+from emp
+group by rollup (deptno, *)
+order by deptno nulls last, ename nulls first;
++--------+--------+----------+
+| DEPTNO | ENAME  | SUMSAL   |
++--------+--------+----------+
+|     10 |        |  8750.00 |
+|     10 | CLARK  |  2450.00 |
+|     10 | KING   |  5000.00 |
+|     10 | MILLER |  1300.00 |
+|     20 |        | 10875.00 |
+|     20 | ADAMS  |  1100.00 |
+|     20 | FORD   |  3000.00 |
+|     20 | JONES  |  2975.00 |
+|     20 | SCOTT  |  3000.00 |
+|     20 | SMITH  |   800.00 |
+|     30 |        |  9400.00 |
+|     30 | ALLEN  |  1600.00 |
+|     30 | BLAKE  |  2850.00 |
+|     30 | JAMES  |   950.00 |
+|     30 | MARTIN |  1250.00 |
+|     30 | TURNER |  1500.00 |
+|     30 | WARD   |  1250.00 |
+|        |        | 29025.00 |
++--------+--------+----------+
+(18 rows)
+
+!ok
+
+# GROUPING distinguishes the detail set (ename grouped, g=0) from the
+# department set (ename not grouped, g=1).
+select g, count(*) as cnt
+from (
+  select grouping(ename) as g
+  from emp
+  group by grouping sets ((deptno), (*)))
+group by g
+order by g;
++---+-----+
+| G | CNT |
++---+-----+
+| 0 |  14 |
+| 1 |   3 |
++---+-----+
+(2 rows)
+
+!ok
+
+# "*" as a complete grouping set returns one detail row per employee.
+select deptno, ename, sum(sal) as sumsal
+from emp
+group by grouping sets (*)
+order by deptno, ename;
++--------+--------+---------+
+| DEPTNO | ENAME  | SUMSAL  |
++--------+--------+---------+
+|     10 | CLARK  | 2450.00 |
+|     10 | KING   | 5000.00 |
+|     10 | MILLER | 1300.00 |
+|     20 | ADAMS  | 1100.00 |
+|     20 | FORD   | 3000.00 |
+|     20 | JONES  | 2975.00 |
+|     20 | SCOTT  | 3000.00 |
+|     20 | SMITH  |  800.00 |
+|     30 | ALLEN  | 1600.00 |
+|     30 | BLAKE  | 2850.00 |
+|     30 | JAMES  |  950.00 |
+|     30 | MARTIN | 1250.00 |
+|     30 | TURNER | 1500.00 |
+|     30 | WARD   | 1250.00 |
++--------+--------+---------+
+(14 rows)
+
+!ok
+
+# "*" combined with the empty grouping set: detail rows, department
+# totals and a grand total.
+select deptno, ename, sum(sal) as sumsal
+from emp
+group by grouping sets ((deptno), (*), ())
+order by deptno nulls last, ename nulls first;
++--------+--------+----------+
+| DEPTNO | ENAME  | SUMSAL   |
++--------+--------+----------+
+|     10 |        |  8750.00 |
+|     10 | CLARK  |  2450.00 |
+|     10 | KING   |  5000.00 |
+|     10 | MILLER |  1300.00 |
+|     20 |        | 10875.00 |
+|     20 | ADAMS  |  1100.00 |
+|     20 | FORD   |  3000.00 |
+|     20 | JONES  |  2975.00 |
+|     20 | SCOTT  |  3000.00 |
+|     20 | SMITH  |   800.00 |
+|     30 |        |  9400.00 |
+|     30 | ALLEN  |  1600.00 |
+|     30 | BLAKE  |  2850.00 |
+|     30 | JAMES  |   950.00 |
+|     30 | MARTIN |  1250.00 |
+|     30 | TURNER |  1500.00 |
+|     30 | WARD   |  1250.00 |
+|        |        | 29025.00 |
++--------+--------+----------+
+(18 rows)
+
+!ok
+
+# "*" inside a tuple that is a ROLLUP argument: detail rows and a grand
+# total.
+select deptno, ename, sum(sal) as sumsal
+from emp
+group by rollup((deptno, *))
+order by deptno nulls last, ename nulls first;
++--------+--------+----------+
+| DEPTNO | ENAME  | SUMSAL   |
++--------+--------+----------+
+|     10 | CLARK  |  2450.00 |
+|     10 | KING   |  5000.00 |
+|     10 | MILLER |  1300.00 |
+|     20 | ADAMS  |  1100.00 |
+|     20 | FORD   |  3000.00 |
+|     20 | JONES  |  2975.00 |
+|     20 | SCOTT  |  3000.00 |
+|     20 | SMITH  |   800.00 |
+|     30 | ALLEN  |  1600.00 |
+|     30 | BLAKE  |  2850.00 |
+|     30 | JAMES  |   950.00 |
+|     30 | MARTIN |  1250.00 |
+|     30 | TURNER |  1500.00 |
+|     30 | WARD   |  1250.00 |
+|        |        | 29025.00 |
++--------+--------+----------+
+(15 rows)
+
+!ok
+
+# Under DEFAULT conformance, * in GROUPING SETS is a parse error;
+# see SqlValidatorTest.testGroupingSetsStarConformance.
+# Nested forms and restrictions are in
+# SqlValidatorTest.testGroupingSetsStarNested.
+!use post
+
+# [CALCITE-7974] Many query rewrites lose the WITHIN GROUP sort order and/or
+# FILTER and/or WITHIN DISTINCT of an Aggregate
+# AggregateCaseToFilterRule changes AGG(CASE WHEN c THEN x END) to
+# AGG(x) FILTER (WHERE c). It must keep the WITHIN GROUP sort order.
+# Result validated with PostgreSQL 14, using
+# STRING_AGG(CASE WHEN deptno = 20 THEN ename END, ',' ORDER BY ename DESC).
+!use scott
+SELECT LISTAGG(CASE WHEN deptno = 20 THEN ename END)
+  WITHIN GROUP (ORDER BY ename DESC) AS names
+FROM emp;
++------------------------------+
+| NAMES                        |
++------------------------------+
+| SMITH,SCOTT,JONES,FORD,ADAMS |
++------------------------------+
+(1 row)
+
+!ok
+
+# The rule does not change a call with WITHIN DISTINCT. Before, it dropped
+# WITHIN DISTINCT and the result was 80 (department 20 has two clerks).
+# Result validated with PostgreSQL 14, using
+# SUM(DISTINCT CASE WHEN job = 'CLERK' THEN deptno END).
+SELECT SUM(CASE WHEN job = 'CLERK' THEN deptno END)
+  WITHIN DISTINCT (deptno) AS s
+FROM emp;
++----+
+| S  |
++----+
+| 60 |
++----+
+(1 row)
+
+!ok
+
+# The validator fails on FILTER after WITHIN GROUP in PERCENTILE_DISC
+# (UnsupportedOperationException in SqlOperatorBinding.getCollationType)
+# Result validated with PostgreSQL 14.
+select percentile_disc(0.5) within group (order by sal)
+    filter (where deptno = 10) as p,
+  percentile_disc(0.5) within group (order by sal desc)
+    filter (where deptno = 10) as pd,
+  percentile_cont(0.5) within group (order by sal)
+    filter (where deptno = 10) as pc
+from emp;
++---------+---------+---------+
+| P       | PD      | PC      |
++---------+---------+---------+
+| 2450.00 | 2450.00 | 2450.00 |
++---------+---------+---------+
+(1 row)
+
+!ok

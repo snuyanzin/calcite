@@ -473,7 +473,9 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
         continue;
       }
       final AggregateCall queryAggCall = ord.e;
-      if (queryAggCall.filterArg >= 0) {
+      if (queryAggCall.filterArg >= 0
+          || queryAggCall.distinctKeys != null
+          || queryAggCall.hasCollation()) {
         // Not supported currently
         return null;
       }
@@ -486,8 +488,13 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
         if (queryAggCall.getAggregation().getKind() != viewAggCall.getAggregation().getKind()
             || queryAggCall.isDistinct() != viewAggCall.isDistinct()
             || queryAggCall.getArgList().size() != viewAggCall.getArgList().size()
-            || queryAggCall.getType() != viewAggCall.getType()
-            || viewAggCall.filterArg >= 0) {
+            || !SqlTypeUtil.equalSansNullability(rexBuilder.getTypeFactory(),
+                queryAggCall.getType(), viewAggCall.getType())
+            // A NOT NULL view call can answer a nullable query call, but a
+            // nullable view call can hold NULLs a NOT NULL one cannot
+            || viewAggCall.getType().isNullable() && !queryAggCall.getType().isNullable()
+            || viewAggCall.filterArg >= 0
+            || viewAggCall.distinctKeys != null) {
           // Continue
           continue;
         }

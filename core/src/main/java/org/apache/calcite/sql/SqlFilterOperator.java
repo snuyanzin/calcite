@@ -107,6 +107,12 @@ public class SqlFilterOperator extends SqlBinaryOperator {
       @Override public int getGroupCount() {
         return 0;
       }
+
+      @Override public RelDataType getCollationType() {
+        final SqlNodeList orderList =
+            requireNonNull(flat.orderList, "orderList");
+        return SqlTypeUtil.deriveType(this, orderList.get(0));
+      }
     };
 
     RelDataType ret = aggCall.getOperator().inferReturnType(opBinding);
