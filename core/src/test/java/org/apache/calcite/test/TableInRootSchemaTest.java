@@ -216,6 +216,66 @@ class TableInRootSchemaTest {
     connection.close();
   }
 
+  /** Helper class for the test for [CALCITE-6764] below. */
+  private static class OrdersTable extends EmptyTable {
+    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
+      // This table can conceivably be created by a declaration such as
+      // CREATE TABLE ORDERS(ORDER_ID BIGINT NOT NULL);
+      final PairList<String, RelDataType> columnDesc = PairList.withCapacity(1);
+      columnDesc.add("ORDER_ID", typeFactory.createSqlType(SqlTypeName.BIGINT));
+      return typeFactory.createStructType(columnDesc);
+    }
+  }
+
+  /** Helper class for the test for [CALCITE-6764] below. */
+  private static class DetailsTable extends EmptyTable {
+    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
+      // Every nested ROW is NOT NULL; the nullability is induced by the LEFT
+      // JOIN rather than declared.  This table can conceivably be created by a
+      // declaration such as
+      // CREATE TABLE DETAILS(
+      //     DETAIL ROW(ITEM ROW(ORDER_ID BIGINT NOT NULL) NOT NULL) NOT NULL);
+      final RelDataType itemType =
+          new RelRecordType(StructKind.FULLY_QUALIFIED,
+              ImmutableList.of(
+                  new RelDataTypeFieldImpl("ORDER_ID", 0,
+                      typeFactory.createSqlType(SqlTypeName.BIGINT))),
+              false);
+      final RelDataType detailType =
+          new RelRecordType(StructKind.FULLY_QUALIFIED,
+              ImmutableList.of(new RelDataTypeFieldImpl("ITEM", 0, itemType)),
+              false);
+      final PairList<String, RelDataType> columnDesc = PairList.withCapacity(1);
+      columnDesc.add("DETAIL", detailType);
+      return typeFactory.createStructType(columnDesc);
+    }
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6764">[CALCITE-6764]
+   * Field access from a nullable ROW should be nullable</a>; a NOT NULL field
+   * two ROW levels deep is selected from the non-preserved side of a LEFT JOIN,
+   * so its nullability is induced by the join rather than declared. */
+  @Test void testNotNullNestedRowFromNonPreservedSideOfLeftJoin()
+      throws Exception {
+    Connection connection = DriverManager.getConnection("jdbc:calcite:");
+    CalciteConnection calciteConnection = connection.unwrap(CalciteConnection.class);
+    calciteConnection.getRootSchema().add("ORDERS", new OrdersTable());
+    calciteConnection.getRootSchema().add("DETAILS", new DetailsTable());
+    Statement statement = calciteConnection.createStatement();
+    // Without the fix to this issue the conversion crashes with an
+    // AssertionError:
+    // java.lang.AssertionError:
+    // Conversion to relational algebra failed to preserve datatypes.
+    ResultSet resultSet =
+        statement.executeQuery("SELECT o.ORDER_ID, d.DETAIL.ITEM.ORDER_ID "
+            + "FROM ORDERS o LEFT JOIN DETAILS d "
+            + "ON o.ORDER_ID = d.DETAIL.ITEM.ORDER_ID");
+    resultSet.close();
+    statement.close();
+    connection.close();
+  }
+
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7043">[CALCITE-7043]
    * Type inferred for SqlItemOperator has incorrect nullability</a>. */
